@@ -57,13 +57,22 @@ QVariant readValue(HKEY key, const wchar_t *valueName)
         return QVariant(QString::fromStdWString(text));
     }
 
-    if (type == REG_DWORD || type == REG_QWORD) {
+    if (type == REG_DWORD) {
         DWORD dw = 0;
         size = sizeof(dw);
         if (RegQueryValueExW(key, valueName, nullptr, &type,
                              reinterpret_cast<LPBYTE>(&dw), &size) != ERROR_SUCCESS)
             return QVariant();
         return QVariant(static_cast<quint32>(dw));
+    }
+
+    if (type == REG_QWORD) {
+        ULONGLONG qw = 0;
+        size = sizeof(qw);
+        if (RegQueryValueExW(key, valueName, nullptr, &type,
+                             reinterpret_cast<LPBYTE>(&qw), &size) != ERROR_SUCCESS)
+            return QVariant();
+        return QVariant(static_cast<qulonglong>(qw));
     }
 
     return QVariant();
@@ -208,7 +217,7 @@ bool parseEntry(HKEY key, const QString &subKeyName, const QString &fullPath,
     // EstimatedSize 单位是 KB
     const QVariant sizeVar = readValue(key, L"EstimatedSize");
     out->sizeBytes = sizeVar.isValid()
-                         ? static_cast<qint64>(sizeVar.toUInt()) * 1024
+                         ? static_cast<qint64>(sizeVar.toULongLong()) * 1024
                          : -1;
 
     // 补丁/更新包的三个特征字段

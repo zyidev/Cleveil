@@ -44,7 +44,7 @@ struct LeftoverItem {
     bool         is64View = true;        // 注册表项用
     bool         requiresAdmin = false;
     LeftoverMatch match = LeftoverMatch::Name;
-    bool         checked = false;       // 只有 PathBound 默认勾选
+    bool         checked = false;       // PathBound 中，安装目录还要名称精确匹配才默认勾选
     QString      note;                  // 给用户的提示
 };
 

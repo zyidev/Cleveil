@@ -26,6 +26,7 @@ class MonitorDialog : public QDialog {
 
 public:
     explicit MonitorDialog(QWidget *parent = nullptr);
+    ~MonitorDialog() override;
 
     void startMonitoring();
     bool isMonitoring() const { return m_monitor->isRunning(); }

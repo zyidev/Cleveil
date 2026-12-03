@@ -59,9 +59,15 @@ public:
                 r.productCode = svc.name;
                 r.name = svc.displayName.isEmpty() ? svc.name : svc.displayName;
                 r.installLocation = isDangerousPath(dir) ? QString() : QDir::toNativeSeparators(dir);
-                r.uninstallString = QStringLiteral("sc delete %1").arg(svc.name);
+                // 不生成 "sc delete" 命令：服务删除必须走带配置备份的
+                // LeftoverRemover（sc qc + DeleteService），否则会绕过受保护服务名单，
+                // 也无法在失败时恢复。这里只展示服务，不提供直接卸载命令。
+                r.uninstallString.clear();
+                r.quietUninstallString.clear();
                 r.iconSource = exe;
-                r.note = svc.binaryPath;
+                r.note = svc.binaryPath.isEmpty()
+                             ? QStringLiteral("服务不做直接卸载；请用残留扫描或 services.msc")
+                             : svc.binaryPath + QStringLiteral("\n服务不做直接卸载；请用残留扫描或 services.msc");
                 r.whitelistBlocked = isInventoryWhitelisted(r.name, QString(), exe)
                                      || isProtectedProcessName(QFileInfo(exe).fileName())
                                      || exe.toLower().contains(QStringLiteral("\\system32\\svchost.exe"));

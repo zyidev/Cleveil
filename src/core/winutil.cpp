@@ -21,6 +21,7 @@
 #include <psapi.h>
 
 #include <functional>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -115,6 +116,58 @@ bool pathEqualsOrUnder(const QString &path, const QString &root)
 {
     if (pathEquals(path, root)) return true;
     return path.startsWith(root + QLatin1Char('/'), Qt::CaseInsensitive);
+}
+
+// 网络路径/映射网络驱动器。回收站只对本地卷有效，删除网络路径时
+// SHFileOperation 会退化成永久删除，所以必须在删除入口拦住。
+bool isRemotePath(const QString &path)
+{
+    if (path.startsWith(QLatin1String("//"))) return true;
+    if (path.size() >= 2 && path.at(1) == QLatin1Char(':')) {
+        wchar_t root[4] = { static_cast<wchar_t>(path.at(0).unicode()), L':', L'\\', L'\0' };
+        return GetDriveTypeW(root) == DRIVE_REMOTE;
+    }
+    return false;
+}
+
+// 把路径解析成"最终落盘路径"：展开 8.3 短名、解析 junction/符号链接、
+// 映射盘和尾随点/空格别名。安全判断必须先做这一步，否则
+// C:\PROGRA~1 会绕过 Program Files 保护。
+// 路径不存在/无权限时退回 GetLongPathName，再退回词法结果。
+QString canonicalFinalPath(const QString &normalized)
+{
+    if (normalized.isEmpty()) return normalized;
+    if (normalized.startsWith(QLatin1String("//")) || isRemotePath(normalized))
+        return normalized;
+
+    const std::wstring native = QDir::toNativeSeparators(normalized).toStdWString();
+
+    HANDLE h = CreateFileW(native.c_str(), 0,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        wchar_t buf[32768] = {};
+        const DWORD n = GetFinalPathNameByHandleW(
+            h, buf, static_cast<DWORD>(std::size(buf)),
+            FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        CloseHandle(h);
+        if (n > 0 && n < std::size(buf)) {
+            QString p = QString::fromWCharArray(buf, static_cast<int>(n));
+            if (p.startsWith(QLatin1String("\\\\?\\UNC\\"), Qt::CaseInsensitive))
+                p = QLatin1String("\\\\") + p.mid(8);
+            else if (p.startsWith(QLatin1String("\\\\?\\")))
+                p = p.mid(4);
+            return normalizedPath(p);
+        }
+    }
+
+    wchar_t longBuf[32768] = {};
+    const DWORD n = GetLongPathNameW(native.c_str(), longBuf,
+                                     static_cast<DWORD>(std::size(longBuf)));
+    if (n > 0 && n < std::size(longBuf))
+        return normalizedPath(QString::fromWCharArray(longBuf, static_cast<int>(n)));
+
+    return normalized;
 }
 
 // 注册表删除的最后一道闸：拒绝盘符级的系统键，以及 Uninstall 键本身。
@@ -238,7 +291,10 @@ bool isPathUnder(const QString &child, const QString &parent)
 
 bool isDangerousPath(const QString &path)
 {
-    const QString full = normalizedPath(path);
+    QString full = normalizedPath(path);
+    if (full.isEmpty()) return true;
+    // 先解析成最终路径，避免 C:\PROGRA~1、Windows.old 别名、junction 等绕过
+    full = canonicalFinalPath(full);
     if (full.isEmpty()) return true;
 
     const QString lower = full.toLower();
@@ -259,6 +315,13 @@ bool isDangerousPath(const QString &path)
         // 这些目录连同其全部子路径都不能删（Windows\System32 也在其中）
         const QStringList treeRoots = {
             QStringLiteral("windows"),
+            QStringLiteral("windows.old"),
+            QStringLiteral("$winreagent"),
+            QStringLiteral("$sysreset"),
+            QStringLiteral("$getcurrent"),
+            QStringLiteral("$windows.~bt"),
+            QStringLiteral("$windows.~ws"),
+            QStringLiteral("config.msi"),
             QStringLiteral("$recycle.bin"),
             QStringLiteral("system volume information"),
             QStringLiteral("recovery"),
@@ -616,6 +679,13 @@ bool recyclePaths(const QStringList &paths, QString *error)
             return false;
         }
 
+        // 网络路径没有回收站；SHFileOperation 会直接永久删除。
+        // 本工具的承诺是“进回收站、可恢复”，因此这里拒绝而不是冒险。
+        if (isRemotePath(normalized)) {
+            if (error) *error = QStringLiteral("网络路径无法移入回收站，已拒绝删除：%1").arg(full);
+            return false;
+        }
+
         // 目录连接点 / 符号链接的目标可能在系统目录里，删链接有时会波及目标
         const DWORD attr = GetFileAttributesW(full.toStdWString().c_str());
         if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
@@ -638,6 +708,11 @@ bool recyclePaths(const QStringList &paths, QString *error)
     const int ret = SHFileOperationW(&op);
     if (ret != 0) {
         if (error) *error = QStringLiteral("移入回收站失败（SHFileOperation 返回 %1）").arg(ret);
+        return false;
+    }
+    // 返回 0 也可能有部分条目被跳过（权限、长路径、回收站配额等）。
+    if (op.fAnyOperationsAborted) {
+        if (error) *error = QStringLiteral("部分文件未能移入回收站（操作被系统中止）");
         return false;
     }
     return true;
@@ -667,7 +742,7 @@ qint64 directorySize(const QString &path, int maxDepth, int *fileCount)
             QDir::Name);
 
         for (const QFileInfo &fi : entries) {
-            if (fi.isSymLink()) continue;              // 防止链接成环
+            if (fi.isSymLink() || fi.isJunction()) continue;   // 防止链接/目录连接成环或逃逸
             if (fi.isDir()) {
                 if (depth < maxDepth) walk(fi.absoluteFilePath(), depth + 1);
             } else {
@@ -695,6 +770,32 @@ QString formatBytes(qint64 bytes)
 
     v /= 1024.0;
     return QStringLiteral("%1 GB").arg(v, 0, 'f', 2);
+}
+
+QString system32Path(const QString &fileName)
+{
+    if (fileName.trimmed().isEmpty()) return {};
+    wchar_t buf[MAX_PATH] = {};
+    const UINT n = GetSystemDirectoryW(buf, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return {};
+    const QString dir = QString::fromWCharArray(buf, static_cast<int>(n));
+    return QDir::toNativeSeparators(dir + QLatin1Char('\\') + fileName.trimmed());
+}
+
+QString windowsDirectoryPath(const QString &fileName)
+{
+    if (fileName.trimmed().isEmpty()) return {};
+    wchar_t buf[MAX_PATH] = {};
+    const UINT n = GetWindowsDirectoryW(buf, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return {};
+    const QString dir = QString::fromWCharArray(buf, static_cast<int>(n));
+    return QDir::toNativeSeparators(dir + QLatin1Char('\\') + fileName.trimmed());
+}
+
+QString powershellPath()
+{
+    const QString p = system32Path(QStringLiteral("WindowsPowerShell\\v1.0\\powershell.exe"));
+    return (!p.isEmpty() && QFileInfo::exists(p)) ? p : QString();
 }
 
 // ===========================================================================
@@ -812,15 +913,35 @@ bool supplementFromUninstallKey(const QString &registryPath, bool is64View,
     }
 
     if (sizeBytes && *sizeBytes < 0) {
-        DWORD dw = 0;
         DWORD type = 0;
-        DWORD cb = sizeof(dw);
-        if (RegQueryValueExW(key, L"EstimatedSize", nullptr, &type,
-                             reinterpret_cast<LPBYTE>(&dw), &cb) == ERROR_SUCCESS
-            && (type == REG_DWORD || type == REG_QWORD) && dw > 0)
+        DWORD cb = 0;
+        // 先探类型/大小；EstimatedSize 绝大多数是 REG_DWORD，少数安装器写 REG_QWORD。
+        if (RegQueryValueExW(key, L"EstimatedSize", nullptr, &type, nullptr, &cb)
+            == ERROR_SUCCESS)
         {
-            *sizeBytes = static_cast<qint64>(dw) * 1024;
-            any = true;
+            if (type == REG_DWORD && cb >= sizeof(DWORD)) {
+                DWORD dw = 0;
+                DWORD dwSize = sizeof(dw);
+                if (RegQueryValueExW(key, L"EstimatedSize", nullptr, &type,
+                                     reinterpret_cast<LPBYTE>(&dw), &dwSize)
+                        == ERROR_SUCCESS
+                    && dw > 0)
+                {
+                    *sizeBytes = static_cast<qint64>(dw) * 1024;
+                    any = true;
+                }
+            } else if (type == REG_QWORD && cb >= sizeof(ULONGLONG)) {
+                ULONGLONG qw = 0;
+                DWORD qwSize = sizeof(qw);
+                if (RegQueryValueExW(key, L"EstimatedSize", nullptr, &type,
+                                     reinterpret_cast<LPBYTE>(&qw), &qwSize)
+                        == ERROR_SUCCESS
+                    && qw > 0)
+                {
+                    *sizeBytes = static_cast<qint64>(qw) * 1024;
+                    any = true;
+                }
+            }
         }
     }
 
@@ -879,9 +1000,16 @@ bool backupRegistryKey(const QString &fullPath, const QString &regFile, QString 
 {
     if (fullPath.isEmpty()) return false;
 
-    // 用系统自带的 reg.exe 导出，产出的 .reg 用户双击就能还原，比二进制 hive 更友好
+    // 用系统自带的 reg.exe 导出，产出的 .reg 用户双击就能还原，比二进制 hive 更友好。
+    // 必须用绝对路径：否则会从应用目录/当前目录加载同名程序（自提权时可被劫持）。
+    const QString reg = system32Path(QStringLiteral("reg.exe"));
+    if (reg.isEmpty()) {
+        if (error) *error = QStringLiteral("无法定位 reg.exe");
+        return false;
+    }
+
     QProcess proc;
-    proc.setProgram(QStringLiteral("reg.exe"));
+    proc.setProgram(reg);
     proc.setArguments({QStringLiteral("export"), fullPath,
                        QDir::toNativeSeparators(regFile), QStringLiteral("/y")});
     proc.start();

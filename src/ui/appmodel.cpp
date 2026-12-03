@@ -240,7 +240,7 @@ bool AppFilterProxy::lessThan(const QModelIndex &left, const QModelIndex &right)
         // 无日期的排最后
         const bool va = a.installDate.isValid();
         const bool vb = b.installDate.isValid();
-        if (va != vb) return vb;      // 有效日期排在无效之前
+        if (va != vb) return va;      // 有效日期排在无效日期之前
         if (!va && !vb) return false;
         return a.installDate < b.installDate;
     }

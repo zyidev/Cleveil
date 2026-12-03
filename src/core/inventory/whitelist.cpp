@@ -120,7 +120,8 @@ bool driverInfRemovable(const QString &infFileName, QString *reason)
 bool isInventoryWhitelisted(const QString &name,
                             const QString &publisher,
                             const QString &installLocation,
-                            const QString &productOrInf)
+                            const QString &productOrInf,
+                            bool checkInstallLocation)
 {
     // 只在参数看起来是 INF 文件名时才套用收件箱驱动规则。
     // 产品码 GUID、AppX 全名不是 oem*.inf，不能因此整条拉黑。
@@ -129,7 +130,10 @@ bool isInventoryWhitelisted(const QString &name,
         && isInboxDriverInf(infName))
         return true;
 
-    if (!installLocation.trimmed().isEmpty()) {
+    // 只有“卸载时会直接删安装目录”的来源才用路径判断。
+    // 驱动包/AppX 的安装位置本来就在系统目录，它们走 pnputil/Remove-AppxPackage，
+    // 不在这里被路径规则误杀。
+    if (checkInstallLocation && !installLocation.trimmed().isEmpty()) {
         if (isDangerousPath(installLocation))
             return true;
 

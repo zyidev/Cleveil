@@ -125,7 +125,9 @@ QVector<InventoryRecord> scanShortcuts(QVector<InventorySourceError> *errors)
     QSet<QString> seen;
     try {
         const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        const bool balance = (hr == S_OK || hr == S_FALSE);
+        // 只在本次真正初始化 COM 时反初始化。S_FALSE 表示线程已有 COM
+        // （主线程通常已由 OleInitialize 初始化），再 CoUninitialize 会破坏 OLE 的计数。
+        const bool balance = (hr == S_OK);
 
         const QStringList roots = {
             expandEnv(QStringLiteral("%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs")),
@@ -218,7 +220,8 @@ QVector<InventoryRecord> scanSnapshotDiff(QVector<InventorySourceError> *errors)
     QSet<QString> seen;
     QString err;
     const QStringList added = InventoryService::snapshotNewDirectories(&err);
-    if (!err.isEmpty() && errors) {
+    // 没有基线不是数据源故障；不要每次刷新都在状态栏报“数据源异常”。
+    if (!err.isEmpty() && !err.contains(QStringLiteral("尚无快照")) && errors) {
         InventorySourceError e;
         e.source = InventorySourceId::SnapshotDiff;
         e.message = err;

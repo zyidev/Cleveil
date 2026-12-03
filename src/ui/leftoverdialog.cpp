@@ -196,6 +196,24 @@ void LeftoverDialog::populateTree()
         }
     }
 
+    // 分类节点的勾选状态必须和子项一致，否则会出现“分类打勾但子项全空”的误导。
+    {
+        const QSignalBlocker blocker(m_tree);
+        for (int i = 0; i < m_tree->topLevelItemCount(); ++i) {
+            QTreeWidgetItem *cat = m_tree->topLevelItem(i);
+            int checked = 0;
+            for (int j = 0; j < cat->childCount(); ++j) {
+                if (cat->child(j)->checkState(0) == Qt::Checked) ++checked;
+            }
+            if (checked == 0)
+                cat->setCheckState(0, Qt::Unchecked);
+            else if (checked == cat->childCount())
+                cat->setCheckState(0, Qt::Checked);
+            else
+                cat->setCheckState(0, Qt::PartiallyChecked);
+        }
+    }
+
     m_tree->expandAll();
 }
 

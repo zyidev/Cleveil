@@ -73,10 +73,14 @@ QVector<InventoryRecord> scanViaWinRt(QVector<InventorySourceError> *errors)
                 } catch (...) {
                 }
 
-                // 系统签名 / WindowsApps 下的微软收件箱包：标白名单，仍可展示
-                const bool blocked = isInventoryWhitelisted(name, publisher, location, fullName)
-                                     || publisher.contains(QStringLiteral("CN=Microsoft Windows"),
-                                                           Qt::CaseInsensitive);
+                // 系统签名 / WindowsApps 下的微软收件箱包：标白名单，仍可展示。
+                // 注意这里不检查安装位置：AppX 的 InstalledLocation 永远在 WindowsApps，
+                // 卸载走 Remove-AppxPackage，不会删目录；用路径判断会把所有商店包误杀。
+                const bool blocked =
+                    isInventoryWhitelisted(name, publisher, location, fullName,
+                                           /*checkInstallLocation=*/false)
+                    || publisher.contains(QStringLiteral("CN=Microsoft Windows"),
+                                          Qt::CaseInsensitive);
 
                 InventoryRecord r;
                 r.source = InventorySourceId::Appx;

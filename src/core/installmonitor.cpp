@@ -51,8 +51,9 @@ constexpr int kHandleCount = kWatchCount + 1;
 
 // 一次变更后等这么久再扫描：安装器往往连续写十几个值，抖动要合并
 constexpr DWORD kDebounceMs     = 2000;
-// 没有注册表事件时，也定期扫一次（防止某些安装器不写 Uninstall 键、只写服务/文件）
-constexpr DWORD kIdleRescanMs   = 15000;
+// 没有注册表事件时，也定期扫一次（防止某些安装器不写 Uninstall 键、只写服务/文件）。
+// 60 秒足够：注册表通知是主通道，空闲重扫只是兜底；AppX 枚举不便宜。
+constexpr DWORD kIdleRescanMs   = 60000;
 // 进程轮询间隔
 constexpr DWORD kProcessPollMs  = 2000;
 
@@ -141,6 +142,10 @@ InstallMonitor::InstallMonitor(QObject *parent)
 InstallMonitor::~InstallMonitor()
 {
     stop();
+    if (d->wakeEvent) {
+        CloseHandle(d->wakeEvent);
+        d->wakeEvent = nullptr;
+    }
     delete d;
 }
 
@@ -164,7 +169,17 @@ void InstallMonitor::start()
     }
 
     m_running = true;
-    d->thread = std::thread(&InstallMonitor::workerLoop, this);
+    // 唤醒事件由 start() 创建，stop() 才能安全地 SetEvent；
+    // 之前由 worker 创建，stop 可能读到正在被关闭的句柄。
+    if (!d->wakeEvent)
+        d->wakeEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    try {
+        d->thread = std::thread(&InstallMonitor::workerLoop, this);
+    } catch (...) {
+        m_running = false;
+        emit scanFailed(QStringLiteral("无法启动安装监控线程"));
+        return;
+    }
     emit started(m_channel);
 }
 
@@ -201,12 +216,14 @@ void InstallMonitor::workerLoop()
     HANDLE events[kHandleCount] = {};
 
     // 退出事件（manual reset，用来从 WaitForMultipleObjects 里立刻返回）
-    d->wakeEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!d->wakeEvent)
+        d->wakeEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     events[kWakeIndex] = d->wakeEvent;
 
     for (int i = 0; i < kWatchCount; ++i) {
         keys[i] = nullptr;
-        events[i] = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        // MSDN 要求 RegNotifyChangeKeyValue 异步通知使用手动重置事件。
+        events[i] = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 
         const WatchTarget &t = kWatchTargets[i];
         if (RegOpenKeyExW(t.root, t.subKey, 0,
@@ -214,9 +231,11 @@ void InstallMonitor::workerLoop()
             keys[i] = nullptr;   // 这一路不可用（例如权限不足），其余继续
             continue;
         }
-        RegNotifyChangeKeyValue(keys[i], TRUE,
-                                REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET,
-                                events[i], TRUE);
+        if (events[i] && RegNotifyChangeKeyValue(keys[i], TRUE,
+                                                 REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET,
+                                                 events[i], TRUE) != ERROR_SUCCESS) {
+            // 通知注册失败：保留 key，后续靠空闲重扫兜底。
+        }
     }
 
     DWORD lastPoll = GetTickCount();
@@ -225,8 +244,13 @@ void InstallMonitor::workerLoop()
         DWORD waitMs = kProcessPollMs;
         const DWORD r = WaitForMultipleObjects(kHandleCount, events, FALSE, waitMs);
 
-        if (r == WAIT_OBJECT_0 + kWakeIndex) break;             // 退出
-        if (r >= WAIT_OBJECT_0 && r < WAIT_OBJECT_0 + kWatchCount) {
+        // CreateEvent 失败或句柄被关闭时 WFMO 会立刻返回 WAIT_FAILED。
+        // 不处理就会变成 100% CPU 忙循环；退避后仍继续走下面的进程轮询/空闲重扫。
+        if (r == WAIT_FAILED) {
+            Sleep(1000);
+        } else if (r == WAIT_OBJECT_0 + kWakeIndex) {
+            break;                                                  // 退出
+        } else if (r >= WAIT_OBJECT_0 && r < WAIT_OBJECT_0 + kWatchCount) {
             const int idx = static_cast<int>(r - WAIT_OBJECT_0);
             if (keys[idx]) {
                 ResetEvent(events[idx]);

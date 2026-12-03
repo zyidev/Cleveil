@@ -51,7 +51,9 @@ UninstallDialog::UninstallDialog(const QVector<UninstallTask> &tasks, QWidget *p
     m_buttons = new QDialogButtonBox(this);
     m_cancelButton = m_buttons->addButton(QStringLiteral("停止"),
                                           QDialogButtonBox::RejectRole);
-    m_buttons->addButton(QStringLiteral("关闭"), QDialogButtonBox::AcceptRole);
+    m_closeButton = m_buttons->addButton(QStringLiteral("关闭"),
+                                         QDialogButtonBox::AcceptRole);
+    m_closeButton->setEnabled(false);   // 运行/核验期间不允许关掉对话框
 
     layout->addWidget(m_currentLabel);
     layout->addWidget(m_hintLabel);
@@ -65,6 +67,10 @@ UninstallDialog::UninstallDialog(const QVector<UninstallTask> &tasks, QWidget *p
     m_runner = new UninstallRunner(this);
     connect(m_runner, &UninstallRunner::finished,
             this, &UninstallDialog::onRunnerFinished);
+
+    m_verifier = new UninstallVerifier(this);
+    connect(m_verifier, &UninstallVerifier::verified,
+            this, &UninstallDialog::onVerified);
 
     // 构造完立即开始跑第一个任务
     QMetaObject::invokeMethod(this, &UninstallDialog::startNext, Qt::QueuedConnection);
@@ -80,18 +86,25 @@ void UninstallDialog::appendLog(const QString &text)
 void UninstallDialog::startNext()
 {
     if (m_cancelled || m_index >= m_tasks.size()) {
+        m_verifier->stop();
         m_currentLabel->setText(m_tasks.size() > 1
                                     ? QStringLiteral("批量卸载结束")
                                     : QStringLiteral("卸载结束"));
         m_progress->setValue(m_tasks.size());
         m_cancelButton->setEnabled(false);
-        m_hintLabel->setText(QStringLiteral("成功 %1 个，未完成 %2 个。")
-                                 .arg(m_succeededCount)
-                                 .arg(m_tasks.size() - m_succeededCount));
+        m_closeButton->setEnabled(true);
+        QString summary = QStringLiteral("成功 %1 个，未完成 %2 个。")
+                              .arg(m_succeededCount)
+                              .arg(m_tasks.size() - m_succeededCount);
+        if (m_unverifiedCount > 0)
+            summary += QStringLiteral("其中 %1 个无法自动核验，请手动确认。")
+                           .arg(m_unverifiedCount);
+        m_hintLabel->setText(summary);
         return;
     }
 
     const UninstallTask &task = m_tasks.at(m_index);
+    m_closeButton->setEnabled(false);
 
     m_currentLabel->setText(QStringLiteral("正在卸载：%1").arg(task.app.name));
     m_progress->setValue(m_index);
@@ -124,21 +137,45 @@ void UninstallDialog::onRunnerFinished(bool started, quint32 exitCode, const QSt
 
     if (!started) {
         appendLog(QStringLiteral("启动失败：%1").arg(error));
-    } else if (exitCode == 0) {
+        ++m_index;
+        QMetaObject::invokeMethod(this, &UninstallDialog::startNext, Qt::QueuedConnection);
+        return;
+    }
+
+    if (exitCode == 0) {
         appendLog(QStringLiteral("卸载程序正常退出（退出码 0）"));
     } else {
         appendLog(QStringLiteral("卸载程序退出码 %1（非 0 不一定代表失败，继续核验）")
                       .arg(exitCode));
     }
 
-    // 与批量向导同一套复核：MSI 看产品码，商店包 / 驱动 / 服务看各自的安装记录。
-    // 没有登记项不能当成“已经卸掉”。
-    if (started && !appStillInstalled(task.app)) {
+    // 安装器可能把自己复制到临时目录后立刻返回，或把清理交给子进程；
+    // 不要在这一刻下结论，交给 UninstallVerifier 在宽限期内轮询。
+    m_currentLabel->setText(QStringLiteral("正在核验：%1").arg(task.app.name));
+    m_hintLabel->setText(QStringLiteral("正在确认安装记录是否已消失…"));
+    appendLog(QStringLiteral("等待安装记录更新…"));
+    m_verifier->start(task.app);
+}
+
+void UninstallDialog::onVerified(InstallState state)
+{
+    if (m_index >= m_tasks.size()) return;
+
+    const UninstallTask &task = m_tasks.at(m_index);
+
+    switch (state) {
+    case InstallState::Removed:
         ++m_succeededCount;
         m_succeededApps << task.app.name;
         appendLog(QStringLiteral("✔ 已确认卸载：安装记录已消失"));
-    } else if (started) {
-        appendLog(QStringLiteral("✖ 安装记录仍在：卸载可能未完成或被取消"));
+        break;
+    case InstallState::Installed:
+        appendLog(QStringLiteral("✖ 安装记录仍在：卸载可能未完成、被取消或被安装器回滚"));
+        break;
+    case InstallState::Unknown:
+        ++m_unverifiedCount;
+        appendLog(QStringLiteral("？ 无法自动核验：该条目没有可查询的安装记录，请手动确认是否卸载成功"));
+        break;
     }
 
     ++m_index;
@@ -148,14 +185,26 @@ void UninstallDialog::onRunnerFinished(bool started, quint32 exitCode, const QSt
 void UninstallDialog::onCancelClicked()
 {
     if (m_index >= m_tasks.size()) {
-        reject();
+        QDialog::reject();
         return;
     }
     if (m_cancelled) return;
     m_cancelled = true;
     m_cancelButton->setEnabled(false);
-    appendLog(QStringLiteral("已请求停止：当前项结束后不再继续"));
-    m_runner->terminate();
+    // 强制结束卸载器（尤其是 msiexec）可能把程序留在半安装/半卸载状态。
+    // 这里只停止队列：当前项继续跑完并核验，之后不再执行剩余项。
+    appendLog(QStringLiteral("已请求停止：当前项会继续执行并核验，完成后不再继续"));
+}
+
+void UninstallDialog::reject()
+{
+    // 运行/核验期间窗口 X 也走这里：转成“停止队列”，不要析构对话框
+    // （析构会 kill 正在运行的卸载器）。
+    if (m_index < m_tasks.size()) {
+        onCancelClicked();
+        return;
+    }
+    QDialog::reject();
 }
 
 } // namespace un

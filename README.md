@@ -9,7 +9,7 @@
 
 Windows 程序卸载与残留清理工具。已安装项来自 Windows 自身：注册表、MSI、应用商店包、OEM 驱动包、服务和安装器卸载文件。卸载仍交给程序自带的卸载器（MSI 走 `msiexec`）。
 
-当前版本 **1.2.2**（修复列表中安装日期与占用空间缺失）。安装包见 [Releases](https://github.com/zyidev/Cleveil/releases) 的 `Cleveil-1.2.2-win64-setup.exe`，装到当前用户目录，不需要管理员权限。
+当前版本 **1.2.3**（P0/P1 安全与稳定性修复，并改为 per-machine 安装）。安装包见 [Releases](https://github.com/zyidev/Cleveil/releases) 的 `Cleveil-1.2.3-win64-setup.exe`，默认装到 `Program Files\Cleveil`，**安装时需要管理员权限**。这是为了避免用户可写安装目录中的 DLL/插件在自提权时被替换。从 1.2.2 及更早的 per-user 安装升级时，请先卸载旧版本。
 
 
 
@@ -34,9 +34,7 @@ Windows 程序卸载与残留清理工具。已安装项来自 Windows 自身：
 
 ## 二、界面
 
-| 主窗口 | 批量卸载向导（选择程序） |
-| --- | --- |
-| ![](docs/screenshot-main.png) | ![](docs/screenshot-batch.png) |
+> 为避免泄露本机安装的软件列表，仓库不再附带真实界面截图。可在 Release 页面或本地运行查看；如需贡献截图，请使用虚拟机/全新系统并脱敏路径与程序名。
 
 ---
 
@@ -54,7 +52,7 @@ Windows 程序卸载与残留清理工具。已安装项来自 Windows 自身：
 一键构建（脚本会自己调 `VsDevCmd.bat` 注入 MSVC 环境，不需要开"开发者命令提示符"）：
 
 ```powershell
-cd Cleveil-1.2.0            # 进入项目目录（克隆/解压后的实际路径）
+cd Cleveil-1.2.3            # 进入项目目录（克隆/解压后的实际路径）
 .\build.ps1                 # Release 构建 + windeployqt 部署 Qt 运行库
 .\build.ps1 -Config Debug   # Debug 构建
 .\build.ps1 -Clean          # 清空 build 后重来

@@ -14,6 +14,7 @@
 
 #include <shellapi.h>      // ShellExecuteExW / SEE_MASK_*
 #include <winsvc.h>
+#include <msi.h>
 #include <string>
 
 #include <winrt/Windows.ApplicationModel.h>
@@ -86,89 +87,145 @@ bool Uninstaller::likelyNeedsAdmin(const InstalledApp &app)
 
 bool msiProductInstalled(const QString &productCode)
 {
-    // 动态取 msi.dll 的导出，避免为一个查询去改链接配置
-    typedef int (WINAPI *QueryStateFn)(LPCWSTR);
-    static QueryStateFn fn = nullptr;
-    static bool resolved = false;
-    if (!resolved) {
-        resolved = true;
-        if (HMODULE msi = LoadLibraryW(L"msi.dll"))
-            fn = reinterpret_cast<QueryStateFn>(GetProcAddress(msi, "MsiQueryProductStateW"));
-    }
-    if (!fn || productCode.trimmed().isEmpty()) return false;
+    // 直接调用 msi.dll 的导出。不要 LoadLibraryW(L"msi.dll")：
+    // 那会先搜索应用程序目录，而 Cleveil 安装在用户可写目录，
+    // 攻击者可以放一个同名 DLL 在自提权时执行。
+    if (productCode.trimmed().isEmpty()) return false;
 
-    // INSTALLSTATE：5 = 默认已安装，3 = 本地已安装，其余（1 未安装 / -1 未知）都不算
-    const int state = fn(productCode.toStdWString().c_str());
-    return state == 5 || state == 3;
+    // INSTALLSTATE：5 = 默认已安装，3 = 本地已安装，其余（1 广告 / 2 未安装 / -1 未知）不算
+    const INSTALLSTATE state =
+        MsiQueryProductStateW(productCode.toStdWString().c_str());
+    return state == INSTALLSTATE_DEFAULT || state == INSTALLSTATE_LOCAL;
 }
 
 namespace {
 
-bool appxPackagePresent(const QString &fullName)
+enum class Presence { Present, Absent, Unknown };
+
+Presence appxPackagePresence(const QString &fullName)
 {
+    if (fullName.trimmed().isEmpty()) return Presence::Unknown;
+
     ensureWinRtApartment();
     try {
         winrt::Windows::Management::Deployment::PackageManager pm;
         auto pkg = pm.FindPackageForUser(L"", fullName.toStdWString());
-        if (!pkg) return false;
-        return !std::wstring(pkg.Id().FullName()).empty();
+        if (!pkg) return Presence::Absent;
+        return std::wstring(pkg.Id().FullName()).empty() ? Presence::Absent
+                                                         : Presence::Present;
     } catch (const winrt::hresult_error &ex) {
         const HRESULT hr = static_cast<HRESULT>(ex.code());
         // 0x80073CF1 = 包未安装；0x80070490 = 找不到元素
         if (hr == static_cast<HRESULT>(0x80073CF1) || hr == static_cast<HRESULT>(0x80070490))
-            return false;
-        return true;
+            return Presence::Absent;
+        return Presence::Unknown;
     } catch (...) {
-        return true;
+        return Presence::Unknown;
     }
 }
 
-bool serviceStillExists(const QString &serviceName)
+Presence servicePresence(const QString &serviceName)
 {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (!scm) return true;
-    SC_HANDLE svc = OpenServiceW(scm, serviceName.toStdWString().c_str(), SERVICE_QUERY_STATUS);
+    if (!scm) return Presence::Unknown;
+
+    SC_HANDLE svc = OpenServiceW(scm, serviceName.toStdWString().c_str(),
+                                 SERVICE_QUERY_STATUS);
     if (svc) {
         CloseServiceHandle(svc);
         CloseServiceHandle(scm);
-        return true;
+        return Presence::Present;
     }
     const DWORD err = GetLastError();
     CloseServiceHandle(scm);
-    return err != ERROR_SERVICE_DOES_NOT_EXIST;
+    return err == ERROR_SERVICE_DOES_NOT_EXIST ? Presence::Absent
+                                               : Presence::Unknown;
 }
 
-bool oemInfStillPresent(const QString &infFileName)
+Presence oemInfPresence(const QString &infFileName)
 {
     const QString name = QFileInfo(infFileName).fileName();
-    if (name.isEmpty()) return true;
+    if (name.isEmpty()) return Presence::Unknown;
+
     wchar_t winDir[MAX_PATH] = {};
-    if (GetWindowsDirectoryW(winDir, MAX_PATH) == 0) return true;
+    if (GetWindowsDirectoryW(winDir, MAX_PATH) == 0) return Presence::Unknown;
+
     const QString path = QDir::toNativeSeparators(
         QString::fromWCharArray(winDir) + QStringLiteral("\\INF\\") + name);
-    return QFileInfo::exists(path);
+    return QFileInfo::exists(path) ? Presence::Present : Presence::Absent;
 }
 
 } // namespace
 
-bool appStillInstalled(const InstalledApp &app)
+InstallState appInstallState(const InstalledApp &app)
 {
-    if (app.type == PackageType::Msi) {
-        if (!app.productCode.trimmed().isEmpty())
-            return msiProductInstalled(app.productCode);
+    switch (app.type) {
+    case PackageType::Msi: {
+        const QString code = app.productCode.trimmed();
+        if (!code.isEmpty()) {
+            if (msiProductInstalled(code)) return InstallState::Installed;
+
+            // 产品码查不到“已安装”有两种可能：
+            //   1) 真的卸载了（真正的 MSI 会返回 ABSENT）；
+            //   2) 这个 GUID 根本不是 MSI 产品码（InstallShield 等常用 GUID 键名）。
+            // 只要登记项还在，就不能判成功，返回 Unknown 交给用户确认。
+            if (!app.registryPath.isEmpty()
+                && registryKeyExists(app.registryPath, app.is64View))
+                return InstallState::Unknown;
+            return InstallState::Removed;
+        }
         if (!app.registryPath.isEmpty())
-            return registryKeyExists(app.registryPath, app.is64View);
-        return true;
+            return registryKeyExists(app.registryPath, app.is64View)
+                       ? InstallState::Installed
+                       : InstallState::Removed;
+        return InstallState::Unknown;
     }
-    if (app.type == PackageType::Store)
-        return app.productCode.trimmed().isEmpty() || appxPackagePresent(app.productCode);
-    if (app.type == PackageType::Driver)
-        return app.productCode.trimmed().isEmpty() || oemInfStillPresent(app.productCode);
-    if (app.type == PackageType::Service)
-        return app.productCode.trimmed().isEmpty() || serviceStillExists(app.productCode);
-    if (!app.registryPath.isEmpty())
-        return registryKeyExists(app.registryPath, app.is64View);
-    return true;
+
+    case PackageType::Store: {
+        if (app.productCode.trimmed().isEmpty()) return InstallState::Unknown;
+        const Presence p = appxPackagePresence(app.productCode);
+        if (p == Presence::Present) return InstallState::Installed;
+        if (p == Presence::Absent) return InstallState::Removed;
+        return InstallState::Unknown;
+    }
+
+    case PackageType::Driver: {
+        if (app.productCode.trimmed().isEmpty()) return InstallState::Unknown;
+        const Presence p = oemInfPresence(app.productCode);
+        if (p == Presence::Present) return InstallState::Installed;
+        if (p == Presence::Absent) return InstallState::Removed;
+        return InstallState::Unknown;
+    }
+
+    case PackageType::Service: {
+        if (app.productCode.trimmed().isEmpty()) return InstallState::Unknown;
+        const Presence p = servicePresence(app.productCode);
+        if (p == Presence::Present) return InstallState::Installed;
+        if (p == Presence::Absent) return InstallState::Removed;
+        return InstallState::Unknown;
+    }
+
+    default:
+        // 普通 EXE：卸载登记项是最可靠的依据。
+        if (!app.registryPath.isEmpty())
+            return registryKeyExists(app.registryPath, app.is64View)
+                       ? InstallState::Installed
+                       : InstallState::Removed;
+
+        // 安装器文件/便携项没有登记项：目录消失、或只剩一个空壳目录，
+        // 才能判定已删除；否则返回 Unknown，交给用户确认。
+        {
+            const QString loc = expandEnv(app.installLocation.trimmed());
+            if (!loc.isEmpty()) {
+                QDir dir(loc);
+                if (!dir.exists()) return InstallState::Removed;
+                if (dir.isEmpty(QDir::AllEntries | QDir::NoDotAndDotDot
+                                | QDir::Hidden | QDir::System))
+                    return InstallState::Removed;
+            }
+        }
+        return InstallState::Unknown;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -180,27 +237,69 @@ UninstallPlan Uninstaller::buildPlan(const InstalledApp &app, bool silent)
     plan.silent     = silent;
     plan.needsAdmin = likelyNeedsAdmin(app);
 
+    // 唯一的安全闸门：UI 的 canUninstall() 只是显示层，批量向导、CLI、
+    // 管理员双击都必须经过这里。任何白名单/启发式项都不允许构建卸载计划。
+    if (app.whitelistBlocked) {
+        plan.reason = QStringLiteral("该程序属于系统共享组件或受保护的安装项，已禁止卸载。");
+        return plan;
+    }
+    if (app.heuristic) {
+        plan.reason = QStringLiteral("该程序是启发式识别项，没有可信的卸载登记，不能用常规卸载。");
+        return plan;
+    }
+
+    // 服务不能直接拼 "sc delete"：那会绕过 deleteService() 的受保护服务名单，
+    // 也没有 sc qc 备份。服务删除统一走残留清理（LeftoverRemover）。
+    if (app.type == PackageType::Service) {
+        plan.reason = QStringLiteral("服务不做直接卸载；请用\"扫描残留\"选择服务项"
+                                     "（删除前会备份 sc qc），或使用 services.msc。");
+        return plan;
+    }
+
     if (app.type == PackageType::Driver) {
-        if (app.whitelistBlocked || app.heuristic) {
-            plan.reason = QStringLiteral("该驱动包在白名单内，已拒绝卸载。");
-            return plan;
-        }
         QString why;
         if (!driverInfRemovable(app.productCode, &why)) {
             plan.reason = why;
             return plan;
         }
-        wchar_t sysDir[MAX_PATH] = {};
-        if (GetSystemDirectoryW(sysDir, MAX_PATH) == 0) {
+        const QString pnputil = system32Path(QStringLiteral("pnputil.exe"));
+        if (pnputil.isEmpty()) {
             plan.reason = QStringLiteral("无法定位 pnputil.exe");
             return plan;
         }
-        plan.program = QDir::toNativeSeparators(
-            QString::fromWCharArray(sysDir) + QStringLiteral("\\pnputil.exe"));
+        plan.program = pnputil;
         plan.arguments << QStringLiteral("/delete-driver")
                        << QFileInfo(app.productCode).fileName()
                        << QStringLiteral("/uninstall");
         plan.needsAdmin = true;
+        plan.silent = true;
+        plan.valid = true;
+        plan.displayCommand = joinCommand(plan.program, plan.arguments);
+        return plan;
+    }
+
+    // ---------- 商店包：Remove-AppxPackage（走 Windows PowerShell 的绝对路径）----------
+    if (app.type == PackageType::Store) {
+        const QString fullName = app.productCode.trimmed();
+        // 包全名由包名/版本/架构/发布者 ID 组成，只允许字母数字和 . _ -
+        // 这样才不会把任意 PowerShell 片段拼进 -Command。
+        static const QRegularExpression kPackageFullName(
+            QStringLiteral("^[A-Za-z0-9._-]{3,300}$"));
+        if (!kPackageFullName.match(fullName).hasMatch()) {
+            plan.reason = QStringLiteral("AppX 包全名异常，已拒绝卸载。");
+            return plan;
+        }
+        const QString ps = powershellPath();
+        if (ps.isEmpty()) {
+            plan.reason = QStringLiteral("找不到 Windows PowerShell，无法卸载商店包。");
+            return plan;
+        }
+        plan.program = ps;
+        plan.arguments << QStringLiteral("-NoProfile")
+                       << QStringLiteral("-NonInteractive")
+                       << QStringLiteral("-Command")
+                       << QStringLiteral("Remove-AppxPackage -Package '%1' -ErrorAction Stop -Confirm:$false")
+                              .arg(fullName);
         plan.silent = true;
         plan.valid = true;
         plan.displayCommand = joinCommand(plan.program, plan.arguments);
@@ -239,7 +338,12 @@ UninstallPlan Uninstaller::buildPlan(const InstalledApp &app, bool silent)
         }
 
         if (!installedCode.isEmpty()) {
-            plan.program = QStringLiteral("msiexec.exe");
+            const QString msiexec = system32Path(QStringLiteral("msiexec.exe"));
+            if (msiexec.isEmpty()) {
+                plan.reason = QStringLiteral("无法定位 msiexec.exe");
+                return plan;
+            }
+            plan.program = msiexec;
             plan.arguments << QStringLiteral("/X%1").arg(installedCode);
             if (silent) {
                 // /qn = 完全无界面，/norestart = 不要自动重启电脑
@@ -437,6 +541,46 @@ void UninstallRunner::terminate()
         m_proc->kill();
     if (m_processHandle)
         TerminateProcess(reinterpret_cast<HANDLE>(m_processHandle), 1);
+}
+
+// ===========================================================================
+//  UninstallVerifier —— 卸载后宽限期核验
+// ===========================================================================
+UninstallVerifier::UninstallVerifier(QObject *parent)
+    : QObject(parent)
+    , m_timer(new QTimer(this))
+{
+    m_timer->setInterval(500);
+    connect(m_timer, &QTimer::timeout, this, &UninstallVerifier::poll);
+}
+
+void UninstallVerifier::start(const InstalledApp &app, int graceMs)
+{
+    m_timer->stop();
+    m_app = app;
+    m_graceMs = qMax(1000, graceMs);
+    m_elapsed.start();
+    // 第一次查询也放在定时器里，避免在调用方栈内同步发出 verified 造成重入。
+    m_timer->start();
+}
+
+void UninstallVerifier::stop()
+{
+    m_timer->stop();
+}
+
+bool UninstallVerifier::isRunning() const
+{
+    return m_timer->isActive();
+}
+
+void UninstallVerifier::poll()
+{
+    const InstallState state = appInstallState(m_app);
+    if (state == InstallState::Removed || m_elapsed.elapsed() >= m_graceMs) {
+        m_timer->stop();
+        emit verified(state);
+    }
 }
 
 } // namespace un

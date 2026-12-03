@@ -9,7 +9,7 @@
 
 A Windows uninstaller and leftover cleaner. Installed items come from Windows itself: the registry, MSI, Store packages, OEM driver packages, services, and installer uninstall files. Uninstalling is still handed to each program's own uninstaller (MSI via `msiexec`).
 
-Current version **1.2.2** (fixes missing install date and size columns). Download `Cleveil-1.2.2-win64-setup.exe` from [Releases](https://github.com/zyidev/Cleveil/releases). It installs into the current user's folder and does not require administrator rights.
+Current version **1.2.3** (P0/P1 security and stability fixes, now installed per-machine). Download `Cleveil-1.2.3-win64-setup.exe` from [Releases](https://github.com/zyidev/Cleveil/releases). It installs to `Program Files\Cleveil` and **requires administrator rights** during setup. This prevents DLL/plugin replacement in a user-writable folder before self-elevation. If you are upgrading from 1.2.2 or earlier per-user installs, uninstall the old version first.
 
 
 
@@ -34,9 +34,7 @@ Current version **1.2.2** (fixes missing install date and size columns). Downloa
 
 ## 2. Screenshots
 
-| Main window | Batch wizard (pick programs) |
-| --- | --- |
-| ![](docs/screenshot-main.png) | ![](docs/screenshot-batch.png) |
+> Real UI screenshots are no longer bundled, because they would expose the local machine's installed-software list. Run the app locally or use the Release page. If you contribute screenshots, use a clean VM and redact paths and program names.
 
 ---
 
@@ -54,7 +52,7 @@ Requirements:
 One command (the script injects the MSVC environment itself, no developer prompt needed):
 
 ```powershell
-cd Cleveil-1.2.0            # the project root after clone/extract
+cd Cleveil-1.2.3            # the project root after clone/extract
 .\build.ps1                 # Release build + windeployqt deployment
 .\build.ps1 -Config Debug   # Debug build
 .\build.ps1 -Clean          # wipe build/ and start over

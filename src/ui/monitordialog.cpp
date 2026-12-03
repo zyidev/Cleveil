@@ -143,6 +143,13 @@ MonitorDialog::MonitorDialog(QWidget *parent)
     clearEvents();
 }
 
+MonitorDialog::~MonitorDialog()
+{
+    // 必须在派生类析构体内停掉监控：如果等 QObject 删除子对象时才 stop()，
+    // stop() 里的 stopped 信号可能打到已经析构一半的对话框。
+    if (m_monitor) m_monitor->stop();
+}
+
 void MonitorDialog::startMonitoring()
 {
     if (m_monitor->isRunning()) return;

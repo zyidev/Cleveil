@@ -40,9 +40,14 @@ public:
     QStringList succeededApps() const { return m_succeededApps; }
     bool allFinished() const { return m_index >= m_tasks.size(); }
 
+protected:
+    // 运行/核验期间禁止直接关闭：窗口 X 也走这里，统一转成“停止队列”。
+    void reject() override;
+
 private slots:
     void startNext();
     void onRunnerFinished(bool started, quint32 exitCode, const QString &error);
+    void onVerified(InstallState state);
     void onCancelClicked();
 
 private:
@@ -51,15 +56,18 @@ private:
     QVector<UninstallTask> m_tasks;
     int        m_index = 0;
     int        m_succeededCount = 0;
+    int        m_unverifiedCount = 0;
     QStringList m_succeededApps;
     bool       m_cancelled = false;
 
     UninstallRunner   *m_runner = nullptr;
+    UninstallVerifier *m_verifier = nullptr;
     QLabel            *m_currentLabel = nullptr;
     QLabel            *m_hintLabel = nullptr;
     QProgressBar      *m_progress = nullptr;
     QPlainTextEdit    *m_log = nullptr;
     QPushButton       *m_cancelButton = nullptr;
+    QPushButton       *m_closeButton = nullptr;
     QDialogButtonBox  *m_buttons = nullptr;
 };
 

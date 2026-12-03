@@ -7,8 +7,10 @@
 // ============================================================================
 
 #include "core/appinfo.h"
+#include "core/inventory/types.h"
 #include "ui/settingsdialog.h"
 
+#include <QFutureWatcher>
 #include <QMainWindow>
 #include <QVector>
 
@@ -30,17 +32,25 @@ class AppTableModel;
 class AppFilterProxy;
 class MonitorDialog;
 
+// 后台扫描结果：apps 已经完成多源合并/投影，errors 用于状态栏提示。
+struct ScanOutput {
+    QVector<InstalledApp> apps;
+    QVector<InventorySourceError> errors;
+};
+
 class MainWindow : public QMainWindow {
     Q_OBJECT
 
 public:
     explicit MainWindow(QWidget *parent = nullptr);
+    ~MainWindow() override;
 
 protected:
     void closeEvent(QCloseEvent *event) override;
 
 private slots:
     void refresh();
+    void onScanFinished();
     void onSearchChanged(const QString &text);
     void onPublisherFilterChanged();
     void onSelectionChanged();
@@ -106,6 +116,13 @@ private:
     QAction *m_actCopy = nullptr;
     QAction *m_actBatch = nullptr;
     QAction *m_actMonitor = nullptr;
+    QAction *m_actRefresh = nullptr;
+    QAction *m_actShowSystem = nullptr;
+    QAction *m_actShowUpdates = nullptr;
+
+    QFutureWatcher<ScanOutput> *m_scanWatcher = nullptr;
+    bool m_scanning = false;
+    bool m_refreshPending = false;
 
     AppSettings m_settings;
     bool m_admin = false;

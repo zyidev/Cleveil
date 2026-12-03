@@ -27,6 +27,7 @@
 #include <QStringList>
 
 #include <algorithm>
+#include <string>
 #include <vector>
 
 namespace un {
@@ -223,6 +224,22 @@ QVector<QPair<QString, QString>> enumValues(HKEY root, const QString &subPath, b
     return result;
 }
 
+// schtasks 重定向输出使用控制台 OEM 代码页，不是 ANSI。
+// 中文/英文系统上两者通常一致，但其它语言（如中欧）会乱码。
+QString decodeConsoleOutput(const QByteArray &data)
+{
+    if (data.isEmpty()) return {};
+    const int needed = MultiByteToWideChar(CP_OEMCP, 0, data.constData(),
+                                           static_cast<int>(data.size()), nullptr, 0);
+    if (needed <= 0) return QString::fromLocal8Bit(data);
+
+    std::wstring wide(static_cast<size_t>(needed), L'\0');
+    if (MultiByteToWideChar(CP_OEMCP, 0, data.constData(),
+                            static_cast<int>(data.size()), wide.data(), needed) <= 0)
+        return QString::fromLocal8Bit(data);
+    return QString::fromWCharArray(wide.data(), needed);
+}
+
 // CSV 行解析（schtasks 输出带引号，需要正确处理 "" 转义）
 QStringList parseCsvRow(const QString &line)
 {
@@ -319,6 +336,10 @@ QVector<LeftoverItem> LeftoverScanner::scan(const InstalledApp &app, const Progr
                                && !isDangerousPath(cleanLocation);
 
     // ---------- 1. 卸载登记项本身 ----------
+    // 只有在登记项确实还存在时才列出来。卸载成功后这个键通常已经没了，
+    // 如果无条件加入并默认勾选，删除时会因为“备份失败”而凭空报一次失败。
+    if (!app.registryPath.trimmed().isEmpty()
+        && registryKeyExists(app.registryPath, app.is64View))
     {
         LeftoverItem it;
         it.kind      = LeftoverKind::RegistryKey;
@@ -327,7 +348,7 @@ QVector<LeftoverItem> LeftoverScanner::scan(const InstalledApp &app, const Progr
         it.detail    = app.registryPath;
         it.is64View  = app.is64View;
         it.match     = LeftoverMatch::PathBound;
-        it.checked   = !app.registryPath.trimmed().isEmpty();
+        it.checked   = true;
         it.note      = QStringLiteral("程序在\"应用列表\"里的登记项");
         addItem(it);
     }
@@ -492,7 +513,19 @@ QVector<LeftoverItem> LeftoverScanner::scan(const InstalledApp &app, const Progr
         it.detail    = QDir::toNativeSeparators(cleanLocation);
         it.sizeBytes = directorySize(it.detail);
         it.match     = LeftoverMatch::PathBound;
-        it.checked   = true;
+
+        // 安装目录默认勾选有风险：InstallLocation 可能写成厂商父目录
+        // （C:\Program Files\Vendor，多个产品共用）。只有目录名与完整程序名
+        // 归一化后完全一致时才默认勾选；其余情况让用户自己确认。
+        const QString appToken = normalizeToken(app.name);
+        const QString folderToken = normalizeToken(it.title);
+        it.checked = !appToken.isEmpty() && appToken == folderToken;
+        if (!it.checked) {
+            it.note = QStringLiteral("安装位置与程序名不完全一致，默认不勾选；"
+                                     "请确认该目录没有和其它程序共用");
+        } else {
+            it.note = QStringLiteral("程序安装目录；删除前请确认没有其它程序共用");
+        }
         addItem(it);
     }
 
@@ -614,14 +647,19 @@ QVector<LeftoverItem> LeftoverScanner::scan(const InstalledApp &app, const Progr
 
     {
         QProcess proc;
-        proc.setProgram(QStringLiteral("schtasks.exe"));
-        proc.setArguments({QStringLiteral("/query"), QStringLiteral("/fo"), QStringLiteral("CSV"),
-                           QStringLiteral("/v")});
-        proc.start();
+        const QString schtasks = system32Path(QStringLiteral("schtasks.exe"));
+        if (schtasks.isEmpty()) {
+            report(QStringLiteral("无法定位 schtasks.exe，跳过计划任务扫描"), 92);
+        } else {
+            proc.setProgram(schtasks);
+            proc.setArguments({QStringLiteral("/query"), QStringLiteral("/fo"), QStringLiteral("CSV"),
+                               QStringLiteral("/v")});
+            proc.start();
+        }
 
-        if (proc.waitForFinished(20000)) {
-            // schtasks 走管道输出的是系统 ANSI 编码（中文系统即 GBK）
-            const QString text = QString::fromLocal8Bit(proc.readAllStandardOutput());
+        if (!schtasks.isEmpty() && proc.waitForFinished(20000)) {
+            // schtasks 重定向输出的是控制台 OEM 编码
+            const QString text = decodeConsoleOutput(proc.readAllStandardOutput());
             const QStringList lines = text.split(QRegularExpression(QStringLiteral("[\r\n]+")),
                                                  Qt::SkipEmptyParts);
 
@@ -719,8 +757,13 @@ bool writeBackupFile(const QString &path, const QByteArray &data, QString *error
 
 bool backupServiceConfig(const QString &serviceName, const QString &file, QString *error)
 {
+    const QString sc = system32Path(QStringLiteral("sc.exe"));
+    if (sc.isEmpty()) {
+        if (error) *error = QStringLiteral("无法定位 sc.exe，已取消删除");
+        return false;
+    }
     QProcess proc;
-    proc.setProgram(QStringLiteral("sc.exe"));
+    proc.setProgram(sc);
     proc.setArguments({QStringLiteral("qc"), serviceName});
     proc.start();
     if (!proc.waitForFinished(15000) || proc.exitCode() != 0) {
@@ -732,8 +775,13 @@ bool backupServiceConfig(const QString &serviceName, const QString &file, QStrin
 
 bool backupScheduledTask(const QString &taskName, const QString &file, QString *error)
 {
+    const QString schtasks = system32Path(QStringLiteral("schtasks.exe"));
+    if (schtasks.isEmpty()) {
+        if (error) *error = QStringLiteral("无法定位 schtasks.exe，已取消删除");
+        return false;
+    }
     QProcess proc;
-    proc.setProgram(QStringLiteral("schtasks.exe"));
+    proc.setProgram(schtasks);
     proc.setArguments({QStringLiteral("/query"), QStringLiteral("/tn"), taskName,
                        QStringLiteral("/xml")});
     proc.start();
@@ -823,7 +871,12 @@ RemovalResult LeftoverRemover::remove(const QVector<LeftoverItem> &items,
                 result.backups << file;
             }
             QProcess proc;
-            proc.setProgram(QStringLiteral("schtasks.exe"));
+            const QString schtasks = system32Path(QStringLiteral("schtasks.exe"));
+            if (schtasks.isEmpty()) {
+                error = QStringLiteral("无法定位 schtasks.exe");
+                break;
+            }
+            proc.setProgram(schtasks);
             proc.setArguments({QStringLiteral("/delete"), QStringLiteral("/tn"),
                                item.extra, QStringLiteral("/f")});
             proc.start();

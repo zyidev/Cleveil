@@ -4,11 +4,15 @@
 
 namespace un {
 
-// 系统共享组件 / 收件箱路径白名单：启发式与安装器文件探测命中后标记为不可卸载。
+// 系统共享组件 / 收件箱路径白名单。
+// checkInstallLocation=false 用于“安装位置天然在系统目录、但卸载并不删目录”的来源
+// （OEM 驱动包在 DriverStore/INF，AppX 在 WindowsApps）。这类来源不能被路径规则误杀，
+// 否则驱动包/商店包会全部变成不可卸载。
 bool isInventoryWhitelisted(const QString &name,
                             const QString &publisher,
                             const QString &installLocation,
-                            const QString &productOrInf = QString());
+                            const QString &productOrInf = QString(),
+                            bool checkInstallLocation = true);
 
 // 驱动包是否为收件箱（非 oem*.inf）——不可作为卸载目标。
 bool isInboxDriverInf(const QString &infFileName);

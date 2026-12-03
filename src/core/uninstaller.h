@@ -10,6 +10,7 @@
 
 #include "core/appinfo.h"
 
+#include <QElapsedTimer>
 #include <QObject>
 #include <QString>
 #include <QStringList>
@@ -27,10 +28,18 @@ namespace un {
 // 返回 true 表示 MsiQueryProductState == INSTALLSTATE_DEFAULT(5) 或 LOCAL(3)。
 bool msiProductInstalled(const QString &productCode);
 
-// 卸载后的复核：MSI 看产品码，商店包看 AppX，驱动看 INF 是否还在，
-// 服务看 SCM，其余看登记项。没有可核对的记录时返回 true（仍视为还在），
-// 避免“键是空的”被当成已经卸载成功。
-bool appStillInstalled(const InstalledApp &app);
+// 卸载后的安装态。
+// 关键：Unknown 绝不能当成 Removed（否则会把失败报成成功），
+// 也不能当成 Installed（否则对没有登记项的安装器文件条目永远失败）。
+enum class InstallState {
+    Installed,   // 有明确证据表明仍然装着
+    Removed,     // 有明确证据表明已经不在了
+    Unknown      // 没有可核对的记录，或查询失败（权限/API 异常）
+};
+
+// 按类型复核：MSI 看产品码/登记项，商店包看 PackageManager，
+// 驱动看 INF，服务看 SCM，其余看登记项；没有可核对记录时返回 Unknown。
+InstallState appInstallState(const InstalledApp &app);
 
 // 一条准备好执行的卸载命令
 struct UninstallPlan {
@@ -87,6 +96,36 @@ private:
     QTimer   *m_timer = nullptr;
     Qt::HANDLE m_processHandle = nullptr;   // 提权通道拿到的进程句柄
     bool       m_finished = false;
+};
+
+// ----------------------------------------------------------------------------
+// UninstallVerifier —— 卸载器退出后的宽限期轮询
+// 很多安装器（NSIS / Inno）会启动子进程后立刻退出，或者要把清理工作
+// 交给服务/另一个进程。立即查一次会把“正在卸载”误判成失败。
+// 这里每 500ms 查一次，最多等 graceMs，期间界面保持响应。
+// ----------------------------------------------------------------------------
+class UninstallVerifier : public QObject {
+    Q_OBJECT
+
+public:
+    explicit UninstallVerifier(QObject *parent = nullptr);
+
+    // 开始核验。graceMs 到点后无论结果如何都会发一次 verified。
+    void start(const InstalledApp &app, int graceMs = 15000);
+    void stop();
+    bool isRunning() const;
+
+signals:
+    void verified(InstallState state);
+
+private slots:
+    void poll();
+
+private:
+    QTimer       *m_timer = nullptr;
+    QElapsedTimer m_elapsed;
+    InstalledApp  m_app;
+    int           m_graceMs = 15000;
 };
 
 } // namespace un

@@ -13,6 +13,7 @@
 #include <QApplication>
 #include <QDateTime>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFont>
 #include <QIcon>
@@ -34,7 +35,7 @@ int main(int argc, char *argv[])
     QApplication::setOrganizationName(QStringLiteral("Cleveil"));
     QApplication::setOrganizationDomain(QStringLiteral("cleveil.local"));
     QApplication::setApplicationName(QStringLiteral("Cleveil"));
-    QApplication::setApplicationVersion(QStringLiteral("1.2.2"));
+    QApplication::setApplicationVersion(QStringLiteral("1.2.3"));
 
     // 应用图标：/icons/app.png 来自 resources/resources.qrc（编译进 exe）
     // 这样即使 exe 被改名、或从别处启动，窗口与任务栏图标依然是 Cleveil 的图
@@ -160,7 +161,9 @@ int main(int argc, char *argv[])
     // 命令行卸载：Cleveil.exe --uninstall "<名称关键词>" [--silent] [--elevate]
     // 复用界面里同一套 Uninstaller / UninstallRunner，用来在没有窗口的情况下
     // 走通"构建命令 → 执行（含 UAC 提权）→ 复核登记项"的完整链路。
-    // 返回码：0 成功、3 匹配到多个或没有匹配、4 命令无法构建、5 执行失败。
+    // 注意：plan.needsAdmin 为真（MSI/msiexec）时会自动提权；--elevate 只是强制。
+    // 返回码：0 成功、3 匹配到多个或没有匹配、4 命令无法构建、
+    //         5 执行后仍确认装在本机、6 没有可核对的安装记录。
     // ------------------------------------------------------------------
     QString uninstallMatch;
     bool    silentFlag  = false;
@@ -216,20 +219,36 @@ int main(int argc, char *argv[])
         runner.run(plan, elevateFlag || plan.needsAdmin);
         loop.exec();
 
-        // 卸载器返回码不可信。和界面一样按安装记录复核，最多等 5 分钟。
-        bool gone = false;
-        for (int i = 0; i < 120; ++i) {
-            if (!un::appStillInstalled(app)) {
-                gone = true;
-                break;
-            }
-            QThread::msleep(2500);
+        // 卸载器返回码不可信。和界面一样按安装记录复核：
+        //   - 明确“还在”：最多等 5 分钟（大程序/重启前清理可能较慢）；
+        //   - 无法核验（没有登记项/查询失败）：最多等 10 秒，然后返回 6，
+        //     不能像以前那样空等 5 分钟，更不能把 Unknown 当成成功。
+        un::InstallState state = un::appInstallState(app);
+        QElapsedTimer wait;
+        wait.start();
+        for (;;) {
+            state = un::appInstallState(app);
+            if (state == un::InstallState::Removed) break;
+            const qint64 limit = (state == un::InstallState::Unknown) ? 10000 : 300000;
+            if (wait.elapsed() >= limit) break;
+            QThread::msleep(1000);
         }
-        std::printf("%s\n", qPrintable(QStringLiteral("退出码=%1  安装记录已消失=%2")
-                                           .arg(exitCode)
-                                           .arg(gone ? QStringLiteral("是") : QStringLiteral("否"))));
+
+        QString stateText;
+        switch (state) {
+        case un::InstallState::Removed:   stateText = QStringLiteral("已卸载"); break;
+        case un::InstallState::Installed: stateText = QStringLiteral("仍安装"); break;
+        case un::InstallState::Unknown:   stateText = QStringLiteral("无法核验"); break;
+        }
+        std::printf("%s\n", qPrintable(QStringLiteral("退出码=%1  安装状态=%2")
+                                           .arg(exitCode).arg(stateText)));
+        if (state == un::InstallState::Unknown)
+            std::printf("%s\n", qPrintable(QStringLiteral(
+                "提示：该条目没有可查询的安装记录（常见于安装器文件/便携项），"
+                "请人工确认是否卸载成功。")));
         OleUninitialize();
-        return gone ? 0 : 5;
+        return state == un::InstallState::Removed ? 0
+               : (state == un::InstallState::Unknown ? 6 : 5);
     }
 
     // ------------------------------------------------------------------
@@ -288,6 +307,8 @@ int main(int argc, char *argv[])
         for (const un::LeftoverItem &it : items) {
             if (it.detail.trimmed().isEmpty()) continue;
             if (it.match != un::LeftoverMatch::PathBound) continue;
+            // 安装目录只有在名称精确匹配时才默认勾选；--apply 不应绕过这个判断。
+            if (!it.checked) continue;
             if ((it.kind == un::LeftoverKind::Folder || it.kind == un::LeftoverKind::File)
                 && un::isDangerousPath(it.detail))
                 continue;

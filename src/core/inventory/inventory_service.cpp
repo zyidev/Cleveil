@@ -81,6 +81,9 @@ void mergeInto(InventoryRecord *dst, const InventoryRecord &src)
     if (dst->quietUninstallString.isEmpty()) dst->quietUninstallString = src.quietUninstallString;
     if (dst->productCode.isEmpty()) dst->productCode = src.productCode;
     if (dst->registryPath.isEmpty()) dst->registryPath = src.registryPath;
+    for (const QString &keyword : src.keywords) {
+        if (!dst->keywords.contains(keyword)) dst->keywords << keyword;
+    }
     if (!dst->installDate.isValid() && src.installDate.isValid())
         dst->installDate = src.installDate;
     if (dst->sizeBytes < 0 && src.sizeBytes >= 0) dst->sizeBytes = src.sizeBytes;
@@ -153,9 +156,14 @@ InstalledApp toInstalledApp(const InventoryRecord &r, const QStringList &sourceT
     app.type = r.packageType;
     app.sources = sourceTags;
     app.heuristic = (r.trust == InventoryTrust::Heuristic);
+    // 驱动包/商店包的安装位置天然在 DriverStore/WindowsApps 这类受保护目录，
+    // 但它们的卸载走 pnputil/Remove-AppxPackage，并不删安装目录。这里必须跳过
+    // “安装位置危险”的判断，否则所有驱动包和商店包都会被误标为不可卸载。
+    const bool checkInstallLocation =
+        r.packageType != PackageType::Driver && r.packageType != PackageType::Store;
     app.whitelistBlocked = r.whitelistBlocked
                            || isInventoryWhitelisted(r.name, r.publisher, r.installLocation,
-                                                     r.productCode);
+                                                     r.productCode, checkInstallLocation);
     app.inventoryNote = r.note;
     if (app.whitelistBlocked && app.inventoryNote.isEmpty())
         app.inventoryNote = QStringLiteral("命中系统共享组件白名单");
@@ -168,6 +176,10 @@ InstalledApp toInstalledApp(const InventoryRecord &r, const QStringList &sourceT
         app.keywords << app.name;
     if (!app.publisher.isEmpty())
         app.keywords << app.publisher;
+    for (const QString &keyword : r.keywords) {
+        if (!keyword.trimmed().isEmpty() && !app.keywords.contains(keyword))
+            app.keywords << keyword;
+    }
     return app;
 }
 
@@ -388,6 +400,11 @@ QStringList InventoryService::snapshotNewDirectories(QString *error)
 
 InventoryScanResult InventoryService::scan(const InventoryScanOptions &options)
 {
+    // 扫描可能运行在 QtConcurrent 工作线程。MSI 原生 API、AppX WinRT、
+    // IShellLink 都需要线程上有 COM 公寓；统一在入口初始化 STA，
+    // 避免 MSI 源先于 AppX 执行时落在未初始化 COM 的线程上。
+    ensureWinRtApartment();
+
     InventoryScanResult result;
     QVector<InventoryRecord> raw;
 

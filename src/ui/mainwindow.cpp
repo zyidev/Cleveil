@@ -46,6 +46,7 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QSplitter>
 #include <QStandardPaths>
 #include <QStatusBar>
@@ -53,6 +54,9 @@
 #include <QToolBar>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <QtConcurrent/QtConcurrent>
+
+#include <exception>
 
 namespace un {
 
@@ -100,6 +104,10 @@ MainWindow::MainWindow(QWidget *parent)
     m_proxy->setShowUpdates(m_settings.showUpdates);
     m_proxy->setShowHeuristic(m_settings.showHeuristic);
 
+    m_scanWatcher = new QFutureWatcher<ScanOutput>(this);
+    connect(m_scanWatcher, &QFutureWatcher<ScanOutput>::finished,
+            this, &MainWindow::onScanFinished);
+
     buildActions();
     buildUi();
 
@@ -120,6 +128,12 @@ MainWindow::MainWindow(QWidget *parent)
     }
 
     refresh();
+}
+
+MainWindow::~MainWindow()
+{
+    // 扫描线程可能还在跑；QFutureWatcher 会随窗口析构，但全局等待光标要还原。
+    if (m_scanning) QGuiApplication::restoreOverrideCursor();
 }
 
 // ===========================================================================
@@ -175,24 +189,26 @@ void MainWindow::buildActions()
     connect(m_actMonitor, &QAction::triggered, this, &MainWindow::openMonitor);
 
     // ----- 视图 -----
-    QAction *actRefresh = new QAction(QStringLiteral("刷新列表"), this);
-    actRefresh->setShortcut(QKeySequence::Refresh);
-    connect(actRefresh, &QAction::triggered, this, &MainWindow::refresh);
+    m_actRefresh = new QAction(QStringLiteral("刷新列表"), this);
+    m_actRefresh->setShortcut(QKeySequence::Refresh);
+    connect(m_actRefresh, &QAction::triggered, this, &MainWindow::refresh);
 
-    QAction *actShowSystem = new QAction(QStringLiteral("显示系统组件"), this);
-    actShowSystem->setCheckable(true);
-    actShowSystem->setChecked(m_settings.showSystemComponents);
-    connect(actShowSystem, &QAction::toggled, this, [this](bool on) {
+    m_actShowSystem = new QAction(QStringLiteral("显示系统组件"), this);
+    m_actShowSystem->setCheckable(true);
+    m_actShowSystem->setChecked(m_settings.showSystemComponents);
+    connect(m_actShowSystem, &QAction::toggled, this, [this](bool on) {
         m_settings.showSystemComponents = on;
         m_settings.save();
         m_proxy->setShowSystemComponents(on);
         updateStatusBar();
+        // 孤儿服务只有在重新扫描时才会进入模型，不能只改代理过滤。
+        refresh();
     });
 
-    QAction *actShowUpdates = new QAction(QStringLiteral("显示更新与补丁"), this);
-    actShowUpdates->setCheckable(true);
-    actShowUpdates->setChecked(m_settings.showUpdates);
-    connect(actShowUpdates, &QAction::toggled, this, [this](bool on) {
+    m_actShowUpdates = new QAction(QStringLiteral("显示更新与补丁"), this);
+    m_actShowUpdates->setCheckable(true);
+    m_actShowUpdates->setChecked(m_settings.showUpdates);
+    connect(m_actShowUpdates, &QAction::toggled, this, [this](bool on) {
         m_settings.showUpdates = on;
         m_settings.save();
         m_proxy->setShowUpdates(on);
@@ -228,10 +244,10 @@ void MainWindow::buildActions()
     actionMenu->addAction(m_actCopy);
 
     QMenu *viewMenu = menuBar()->addMenu(QStringLiteral("视图"));
-    viewMenu->addAction(actRefresh);
+    viewMenu->addAction(m_actRefresh);
     viewMenu->addSeparator();
-    viewMenu->addAction(actShowSystem);
-    viewMenu->addAction(actShowUpdates);
+    viewMenu->addAction(m_actShowSystem);
+    viewMenu->addAction(m_actShowUpdates);
 
     QMenu *helpMenu = menuBar()->addMenu(QStringLiteral("帮助"));
     helpMenu->addAction(actSettings);
@@ -241,7 +257,7 @@ void MainWindow::buildActions()
     QToolBar *toolbar = addToolBar(QStringLiteral("主工具栏"));
     toolbar->setMovable(false);
     toolbar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    toolbar->addAction(actRefresh);
+    toolbar->addAction(m_actRefresh);
     toolbar->addSeparator();
     toolbar->addAction(m_actUninstall);
     toolbar->addAction(m_actSilent);
@@ -460,8 +476,19 @@ void MainWindow::buildUi()
 
 void MainWindow::refresh()
 {
+    // 扫描包含注册表、MSI、AppX、服务和目录体积统计，不能放在 UI 线程。
+    // 扫描期间再点刷新只记一个 pending，结束后自动补一次。
+    if (m_scanning) {
+        m_refreshPending = true;
+        return;
+    }
+
+    m_scanning = true;
+    m_refreshPending = false;
+    if (m_actRefresh) m_actRefresh->setEnabled(false);
     QGuiApplication::setOverrideCursor(Qt::WaitCursor);
     m_busyBar->setVisible(true);
+    statusBar()->showMessage(QStringLiteral("正在扫描已安装程序…"));
 
     // 多源枚举：ARP 逻辑仍由 RegistryScanner 提供，经 InventoryService 合并其它来源。
     InventoryScanOptions opt;
@@ -476,25 +503,70 @@ void MainWindow::refresh()
     opt.snapshotDiff = m_settings.scanSnapshotDiff;
     opt.includeHeuristicInSoftware = m_settings.showHeuristic;
 
-    const InventoryScanResult bundle = InventoryService::scan(opt);
-    QVector<InstalledApp> apps = InventoryService::projectApps(bundle, m_settings.showSystemComponents);
+    const bool includeOrphanServices = m_settings.showSystemComponents;
+    m_scanWatcher->setFuture(QtConcurrent::run([opt, includeOrphanServices]() -> ScanOutput {
+        ScanOutput out;
+        try {
+            const InventoryScanResult bundle = InventoryService::scan(opt);
+            out.errors = bundle.errors;
+            out.apps = InventoryService::projectApps(bundle, includeOrphanServices);
+        } catch (const std::exception &ex) {
+            InventorySourceError err;
+            err.source = InventorySourceId::Arp;
+            err.message = QString::fromUtf8(ex.what());
+            out.errors.push_back(err);
+        } catch (...) {
+            InventorySourceError err;
+            err.source = InventorySourceId::Arp;
+            err.message = QStringLiteral("扫描时出现未知异常");
+            out.errors.push_back(err);
+        }
+        return out;
+    }));
+}
+
+void MainWindow::onScanFinished()
+{
+    m_scanning = false;
+    QGuiApplication::restoreOverrideCursor();
+    m_busyBar->setVisible(false);
+    if (m_actRefresh) m_actRefresh->setEnabled(true);
+
+    ScanOutput out;
+    try {
+        out = m_scanWatcher->result();
+    } catch (const std::exception &ex) {
+        InventorySourceError err;
+        err.source = InventorySourceId::Arp;
+        err.message = QString::fromUtf8(ex.what());
+        out.errors.push_back(err);
+    } catch (...) {
+        InventorySourceError err;
+        err.source = InventorySourceId::Arp;
+        err.message = QStringLiteral("扫描时出现未知异常");
+        out.errors.push_back(err);
+    }
 
     IconProvider::instance().clear();
-    m_model->setApps(std::move(apps));
+    m_model->setApps(std::move(out.apps));
 
-    m_busyBar->setVisible(false);
-    QGuiApplication::restoreOverrideCursor();
-
-    if (!bundle.errors.isEmpty()) {
+    if (!out.errors.isEmpty()) {
         QStringList msgs;
-        for (int i = 0; i < bundle.errors.size() && i < 3; ++i)
-            msgs << bundle.errors.at(i).message;
-        statusBar()->showMessage(QStringLiteral("部分数据源异常：%1").arg(msgs.join(QStringLiteral("；"))),
-                                 8000);
+        for (int i = 0; i < out.errors.size() && i < 3; ++i)
+            msgs << out.errors.at(i).message;
+        statusBar()->showMessage(QStringLiteral("部分数据源异常：%1")
+                                     .arg(msgs.join(QStringLiteral("；"))), 8000);
+    } else {
+        statusBar()->clearMessage();
     }
 
     updateStatusBar();
     updateDetailPanel();
+
+    if (m_refreshPending) {
+        m_refreshPending = false;
+        QMetaObject::invokeMethod(this, &MainWindow::refresh, Qt::QueuedConnection);
+    }
 }
 
 void MainWindow::updateStatusBar()
@@ -601,6 +673,10 @@ void MainWindow::updateDetailPanel()
                 : (app.inventoryNote.isEmpty()
                        ? QStringLiteral("该驱动包不允许从这里卸载。")
                        : app.inventoryNote));
+    } else if (app.type == PackageType::Service) {
+        m_valueCommand->setPlainText(
+            QStringLiteral("服务不能从这里直接删除。请使用\"扫描残留\"选择服务项"
+                           "（删除前会备份 sc qc），或使用 services.msc。"));
     } else if (app.canUninstall()) {
         QString cmd = app.uninstallString;
         if (cmd.isEmpty()) cmd = app.quietUninstallString;
@@ -610,18 +686,26 @@ void MainWindow::updateDetailPanel()
     }
 
     const bool canUninstall = app.canUninstall();
+    // 强制卸载会绕过安装器直接删登记项/文件，绝不能作用在白名单项上。
+    const bool canForce = !app.whitelistBlocked
+                          && app.type != PackageType::Store
+                          && app.type != PackageType::Driver
+                          && app.type != PackageType::Service;
     m_btnUninstall->setEnabled(canUninstall);
     m_btnSilent->setEnabled(canUninstall);
-    m_btnForce->setEnabled(true);
+    m_btnForce->setEnabled(canForce);
     m_actUninstall->setEnabled(canUninstall);
     m_actSilent->setEnabled(canUninstall);
-    m_actForce->setEnabled(true);
+    m_actForce->setEnabled(canForce);
     m_actOpenFolder->setEnabled(!app.installLocation.isEmpty());
     m_actScanLeftover->setEnabled(true);
     m_actCopy->setEnabled(true);
 
     // 多选时禁用"强制卸载"（一次只处理一个）
-    if (rows.size() > 1) m_btnForce->setEnabled(false);
+    if (rows.size() > 1) {
+        m_btnForce->setEnabled(false);
+        m_actForce->setEnabled(false);
+    }
 }
 
 // ===========================================================================
@@ -710,8 +794,6 @@ void MainWindow::runUninstall(const QVector<InstalledApp> &apps, bool silent)
 {
     if (apps.isEmpty()) return;
 
-    if (!confirmUninstall(apps, silent)) return;
-
     QVector<UninstallTask> tasks;
     QStringList skipped;
 
@@ -738,16 +820,23 @@ void MainWindow::runUninstall(const QVector<InstalledApp> &apps, bool silent)
         QMessageBox::information(
             this, QStringLiteral("无法卸载"),
             QStringLiteral("所选项目无法卸载：\n\n%1\n\n"
-                           "请改用\"强制卸载\"清理。")
+                           "白名单/启发式项不能走常规卸载；其他情况可改用\"强制卸载\"清理。")
                 .arg(skipped.join(QLatin1Char('\n'))));
         return;
     }
+
+    // 只对真正能执行的项弹确认框，避免先确认再报“无法卸载”。
+    QVector<InstalledApp> confirmApps;
+    confirmApps.reserve(tasks.size());
+    for (const UninstallTask &task : tasks) confirmApps << task.app;
+
+    if (!confirmUninstall(confirmApps, silent)) return;
 
     if (!skipped.isEmpty()) {
         QMessageBox::information(
             this, QStringLiteral("部分程序被跳过"),
             QStringLiteral("以下项目无法卸载，已跳过：\n\n%1\n\n"
-                           "可稍后用\"强制卸载\"处理。")
+                           "白名单/启发式项不能走常规卸载。")
                 .arg(skipped.join(QLatin1Char('\n'))));
     }
 
@@ -818,7 +907,30 @@ void MainWindow::forceUninstallSelected()
 
     const InstalledApp app = apps.first();
 
-    const QString warning =
+    // 白名单项是“系统共享组件”的安全底线，强制卸载也不能绕过。
+    if (app.whitelistBlocked) {
+        QMessageBox::warning(
+            this, QStringLiteral("已禁止强制卸载"),
+            QStringLiteral("「%1」被标记为系统共享组件/受保护安装项，不能强制卸载。\n\n"
+                           "如果确认是误判，请在设置中改为显示系统组件后，"
+                           "使用对应产品的官方卸载程序处理。")
+                .arg(app.name));
+        return;
+    }
+
+    // 商店包/驱动包/服务有各自的正确卸载通道，强行删登记项只会留下坏状态。
+    if (app.type == PackageType::Store || app.type == PackageType::Driver
+        || app.type == PackageType::Service)
+    {
+        QMessageBox::information(
+            this, QStringLiteral("请使用常规卸载"),
+            QStringLiteral("「%1」应通过常规卸载处理（商店包走 Remove-AppxPackage，"
+                           "驱动包走 pnputil，服务走服务管理器）。")
+                .arg(app.name));
+        return;
+    }
+
+    QString warning =
         QStringLiteral("对「%1」执行强制卸载，会进行以下操作：\n\n"
                        "1. 结束安装目录下正在运行的进程\n"
                        "2. 删除它在\"应用列表\"中的登记项（删除前自动导出 .reg 备份）\n"
@@ -826,6 +938,10 @@ void MainWindow::forceUninstallSelected()
                        "适用场景：程序自带的卸载器损坏、卸载到一半失败、安装包丢失。\n\n"
                        "确定继续吗？")
             .arg(app.name);
+    if (app.heuristic) {
+        warning.prepend(QStringLiteral("注意：这是启发式识别项，没有可信的卸载登记。\n"
+                                       "强制卸载只会清理安装目录，请确认目录确实属于该程序。\n\n"));
+    }
 
     if (QMessageBox::warning(this, QStringLiteral("强制卸载"),
                              warning, QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
@@ -852,7 +968,12 @@ void MainWindow::forceUninstallSelected()
     QString backupFile;
     QString error;
 
-    const bool removed = ForceUninstaller::removeRegistration(app, backupDir, &backupFile, &error);
+    bool removed = true;
+    if (!app.registryPath.trimmed().isEmpty()) {
+        removed = ForceUninstaller::removeRegistration(app, backupDir, &backupFile, &error);
+    } else {
+        error.clear();  // 启发式/安装器文件条目没有登记项，不需要删
+    }
     refresh();
 
     if (!removed && !error.isEmpty()) {
@@ -896,7 +1017,10 @@ void MainWindow::openRegistryEditor()
     const QString path = apps.first().registryPath;
     QApplication::clipboard()->setText(path);
 
-    QProcess::startDetached(QStringLiteral("regedit.exe"), {});
+    // 绝对路径，避免从用户可写的安装目录加载同名 regedit.exe
+    const QString regedit = windowsDirectoryPath(QStringLiteral("regedit.exe"));
+    if (!regedit.isEmpty())
+        QProcess::startDetached(regedit, {});
 
     QMessageBox::information(
         this, QStringLiteral("定位到注册表项"),
@@ -993,6 +1117,16 @@ void MainWindow::editSettings()
     m_settings = dialog.settings();
     m_settings.save();
 
+    // 用 QSignalBlocker 同步菜单勾选状态，避免 setChecked 触发一次多余刷新。
+    if (m_actShowSystem) {
+        const QSignalBlocker blocker(m_actShowSystem);
+        m_actShowSystem->setChecked(m_settings.showSystemComponents);
+    }
+    if (m_actShowUpdates) {
+        const QSignalBlocker blocker(m_actShowUpdates);
+        m_actShowUpdates->setChecked(m_settings.showUpdates);
+    }
+
     m_proxy->setShowSystemComponents(m_settings.showSystemComponents);
     m_proxy->setShowUpdates(m_settings.showUpdates);
     m_proxy->setShowHeuristic(m_settings.showHeuristic);
@@ -1021,7 +1155,7 @@ void MainWindow::showAbout()
     QMessageBox::about(
         this, QStringLiteral("关于 Cleveil"),
         QStringLiteral(
-            "<h3>Cleveil 1.2.2</h3>"
+            "<h3>Cleveil 1.2.3</h3>"
             "<p>Windows 程序卸载与残留清理工具。</p>"
             "<p><b>功能</b><br>"
             "· 多源枚举：ARP 注册表 + MSI API + AppX + OEM 驱动包 + 服务 + 安装器卸载文件<br>"
@@ -1032,7 +1166,7 @@ void MainWindow::showAbout()
             "· 强制卸载：结束进程 + 删除登记项 + 残留深度清理<br>"
             "· 残留覆盖：注册表项、安装目录、用户数据、快捷方式、服务、启动项、计划任务<br>"
             "· 删除前备份：注册表导出 .reg、文件进回收站<br>"
-            "· <b>数字签名</b>：内置 Authenticode 验签，签/验工具见 scripts/sign.ps1<br>"
+            "· <b>数字签名</b>：发布前用 scripts/sign.ps1 签名并验签<br>"
             "· 导出 CSV / HTML 清单</p>"
             "<p>技术栈：C++20 + Qt 6 Widgets（Win32 API），无运行时依赖。</p>"));
 }

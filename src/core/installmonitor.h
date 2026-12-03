@@ -34,8 +34,11 @@ enum class MonitorChannel {
 
 inline QString monitorChannelText(MonitorChannel c)
 {
-    return c == MonitorChannel::Driver ? QStringLiteral("内核驱动通道")
-                                       : QStringLiteral("注册表通知通道（用户态）");
+    // 目前只是探测到 \\.\CleveilMon 设备，事件仍来自注册表通知；
+    // 不要把“设备存在”说成已经在读内核事件。
+    return c == MonitorChannel::Driver
+               ? QStringLiteral("检测到驱动设备（事件流未启用，仍用注册表通道）")
+               : QStringLiteral("注册表通知通道（用户态）");
 }
 
 // 一条监控事件

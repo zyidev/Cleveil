@@ -9,7 +9,7 @@
 # ============================================================================
 cmake_minimum_required(VERSION 3.21)
 
-project(Cleveil VERSION 1.2.2 LANGUAGES CXX)
+project(Cleveil VERSION 1.2.3 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -84,12 +84,29 @@ target_link_libraries(Cleveil PRIVATE
     msi         # MsiEnumProductsEx / MsiGetProductInfoEx（禁止 Win32_Product）
     setupapi    # OEM 驱动包 INF / DriverStore
     WindowsApp  # AppX PackageManager（WinRT）
+    runtimeobject # RoInitialize / WinRT 基础运行时
 )
 
+# ---------------------------------------------------------------------------
+# 安全加固：
+#   /guard:cf  控制流保护
+#   /sdl       额外的编译器安全检查
+#   /W4        更严格的警告
+#   /Qspectre  需要安装 "Spectre-mitigated libraries"；默认关闭，避免 CI/开发机
+#              没装对应库时链接失败。装好库后 -DCLEVEIL_ENABLE_SPECTRE=ON。
+# ---------------------------------------------------------------------------
+option(CLEVEIL_ENABLE_SPECTRE "Enable /Qspectre (requires Spectre-mitigated libraries)" OFF)
+
 if (MSVC)
+    set(CLEVEIL_HARDENING_COMPILE /utf-8 /W4 /permissive- /guard:cf /sdl /wd4996)
+    set(CLEVEIL_HARDENING_LINK /guard:cf /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA)
+    if (CLEVEIL_ENABLE_SPECTRE)
+        list(APPEND CLEVEIL_HARDENING_COMPILE /Qspectre)
+    endif()
+
     # /utf-8：源码里有大量中文字面量，必须让 MSVC 按 UTF-8 解析，否则会乱码
-    target_compile_options(Cleveil PRIVATE /utf-8 /W3 /permissive-)
-    target_link_options(Cleveil PRIVATE /SUBSYSTEM:WINDOWS)
+    target_compile_options(Cleveil PRIVATE ${CLEVEIL_HARDENING_COMPILE})
+    target_link_options(Cleveil PRIVATE /SUBSYSTEM:WINDOWS ${CLEVEIL_HARDENING_LINK})
     # 内嵌资源里的中文同样按 UTF-8 交给 rc.exe
     set(CMAKE_RC_FLAGS "${CMAKE_RC_FLAGS} /nologo")
 endif()
@@ -98,5 +115,36 @@ set_target_properties(Cleveil PROPERTIES
     VERSION ${PROJECT_VERSION}
     WIN32_EXECUTABLE TRUE
 )
+
+# ---------------------------------------------------------------------------
+# 单元测试（Qt Test）。只链接不需要 Widgets 的核心模块，便于 CI 快速执行。
+# ---------------------------------------------------------------------------
+include(CTest)
+if (BUILD_TESTING)
+    find_package(Qt6 6.10 QUIET COMPONENTS Test)
+    if (TARGET Qt6::Test)
+        qt_add_executable(CleveilTests
+            tests/test_core.cpp
+            src/core/winutil.cpp
+            src/core/uninstaller.cpp
+            src/core/uninstaller.h
+            src/core/exporter.cpp
+            src/core/inventory/whitelist.cpp
+        )
+        target_include_directories(CleveilTests PRIVATE src)
+        if (MSVC)
+            target_compile_options(CleveilTests PRIVATE ${CLEVEIL_HARDENING_COMPILE})
+            target_link_options(CleveilTests PRIVATE ${CLEVEIL_HARDENING_LINK})
+        endif()
+        target_link_libraries(CleveilTests PRIVATE
+            Qt6::Core Qt6::Gui Qt6::Test
+            advapi32 shell32 ole32 user32 gdi32 psapi version shlwapi
+            comctl32 crypt32 wintrust msi setupapi WindowsApp runtimeobject
+        )
+        add_test(NAME CleveilTests COMMAND CleveilTests)
+    else()
+        message(STATUS "Qt6::Test not found; CleveilTests disabled")
+    endif()
+endif()
 
 # 运行时的 Qt 依赖（windeployqt 生成可分发的目录，见 build.ps1）

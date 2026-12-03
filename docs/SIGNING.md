@@ -90,8 +90,8 @@ Get-AuthenticodeSignature -LiteralPath .\build\Cleveil.exe | Format-List
 
 1. `signtool verify /pa /v build\Cleveil.exe` → 输出 `Successfully verified`；
 2. 资源管理器 → 右键 exe → 属性 → **数字签名**页签能看到签名者；
-3. 运行 Cleveil → 帮助 → 关于 → "本程序签名状态"应显示"签名有效，签名者：xxx"
-   （这一栏由 `src/core/signature.cpp` 里的 `WinVerifyTrust` 实时算出来，不是写死的文案）。
+3. 运行 `.\scripts\sign.ps1 -Verify`，或用 `Get-AuthenticodeSignature -LiteralPath .\build\Cleveil.exe | Format-List`
+   查看签名状态（1.2.x 的“关于”窗口不再内置验签展示）。
 
 ---
 

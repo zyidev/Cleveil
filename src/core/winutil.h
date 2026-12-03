@@ -106,6 +106,19 @@ qint64 directorySize(const QString &path, int maxDepth = 8, int *fileCount = nul
 QString formatBytes(qint64 bytes);
 
 // -------------------------------------------------------------------------
+// 系统目录下的可执行文件绝对路径。
+// 为什么要显式限定：CreateProcess / LoadLibrary 的搜索顺序里，
+// 应用程序所在目录优先于 System32。Cleveil 默认安装在用户可写的
+// %LOCALAPPDATA%\Programs 下，并且支持自提权；如果直接调用
+// "reg.exe" / "msiexec.exe"，攻击者只要在安装目录放一个同名文件，
+// 就能在管理员上下文里执行任意代码。
+// 取不到系统目录时返回空字符串，调用方必须按失败处理。
+// -------------------------------------------------------------------------
+QString system32Path(const QString &fileName);       // %SystemRoot%\System32\<fileName>
+QString windowsDirectoryPath(const QString &fileName); // %SystemRoot%\<fileName>
+QString powershellPath();                            // Windows PowerShell v1.0 的绝对路径
+
+// -------------------------------------------------------------------------
 // 五、注册表
 // -------------------------------------------------------------------------
 

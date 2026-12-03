@@ -15,7 +15,9 @@
 #include "core/winutil.h"
 
 #include <QApplication>
+#include <QBrush>
 #include <QCheckBox>
+#include <QColor>
 #include <QDateTime>
 #include <QDir>
 #include <QHBoxLayout>
@@ -30,6 +32,10 @@
 #include <QTableWidget>
 #include <QTimer>
 #include <QVBoxLayout>
+#include <QtConcurrent/QtConcurrent>
+
+#include <exception>
+#include <objbase.h>
 
 namespace un {
 
@@ -63,6 +69,13 @@ BatchWizard::BatchWizard(const QVector<InstalledApp> &allApps,
 
     m_runner = new UninstallRunner(this);
     connect(m_runner, &UninstallRunner::finished, this, &BatchWizard::onRunnerFinished);
+
+    m_verifier = new UninstallVerifier(this);
+    connect(m_verifier, &UninstallVerifier::verified, this, &BatchWizard::onVerified);
+
+    m_cleanupWatcher = new QFutureWatcher<CleanupResult>(this);
+    connect(m_cleanupWatcher, &QFutureWatcher<CleanupResult>::finished,
+            this, &BatchWizard::onCleanupFinished);
 
     buildSelectPage();
     buildOptionPage();
@@ -119,12 +132,22 @@ void BatchWizard::buildSelectPage()
     m_table->setRowCount(m_allApps.size());
     for (int row = 0; row < m_allApps.size(); ++row) {
         const InstalledApp &app = m_allApps.at(row);
+        const bool selectable = app.canUninstall();
 
         QTableWidgetItem *nameItem = new QTableWidgetItem(app.name);
-        nameItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsUserCheckable);
-        nameItem->setCheckState(preIds.contains(app.id) ? Qt::Checked : Qt::Unchecked);
+        Qt::ItemFlags flags = Qt::ItemIsEnabled | Qt::ItemIsSelectable;
+        if (selectable) flags |= Qt::ItemIsUserCheckable;
+        nameItem->setFlags(flags);
+        if (selectable)
+            nameItem->setCheckState(preIds.contains(app.id) ? Qt::Checked : Qt::Unchecked);
         nameItem->setData(Qt::UserRole, app.id);
-        nameItem->setToolTip(app.installLocation);
+        nameItem->setToolTip(selectable
+                                 ? app.installLocation
+                                 : (app.inventoryNote.isEmpty()
+                                        ? QStringLiteral("该程序不允许卸载")
+                                        : app.inventoryNote));
+        if (!selectable)
+            nameItem->setForeground(QBrush(QColor(0x8a, 0x90, 0x9c)));
         m_table->setItem(row, kColCheck, nameItem);
 
         m_table->setItem(row, kColPublisher, new QTableWidgetItem(app.publisher));
@@ -146,7 +169,8 @@ void BatchWizard::buildSelectPage()
 void BatchWizard::selectAll(bool on)
 {
     for (int row = 0; row < m_table->rowCount(); ++row) {
-        if (QTableWidgetItem *item = m_table->item(row, kColCheck))
+        QTableWidgetItem *item = m_table->item(row, kColCheck);
+        if (item && (item->flags() & Qt::ItemIsUserCheckable))
             item->setCheckState(on ? Qt::Checked : Qt::Unchecked);
     }
 }
@@ -154,8 +178,9 @@ void BatchWizard::selectAll(bool on)
 void BatchWizard::invertSelection()
 {
     for (int row = 0; row < m_table->rowCount(); ++row) {
-        if (QTableWidgetItem *item = m_table->item(row, kColCheck))
-            item->setCheckState(item->checkState() == Qt::Checked ? Qt::Unchecked : Qt::Checked);
+        QTableWidgetItem *item = m_table->item(row, kColCheck);
+        if (!item || !(item->flags() & Qt::ItemIsUserCheckable)) continue;
+        item->setCheckState(item->checkState() == Qt::Checked ? Qt::Unchecked : Qt::Checked);
     }
 }
 
@@ -315,8 +340,9 @@ void BatchWizard::startExecution()
 
     if (m_queue.isEmpty()) m_queue = chosenApps();
 
-    m_index = m_ok = m_fail = m_skip = 0;
+    m_index = m_ok = m_fail = m_skip = m_unknown = 0;
     m_succeeded.clear();
+    m_verifyApp = InstalledApp();
     m_stopRequested = false;
 
     m_progress->setRange(0, m_queue.size());
@@ -348,8 +374,10 @@ void BatchWizard::runNextApp()
         const UninstallPlan fallback = Uninstaller::buildPlan(app, false);
         if (!fallback.valid) {
             ++m_skip;
-            logLine(QStringLiteral("  ✗ %1：注册表里没有可用的卸载命令，已跳过（可改用强制卸载）")
-                        .arg(app.name));
+            const QString why = plan.reason.isEmpty() ? fallback.reason : plan.reason;
+            logLine(QStringLiteral("  ✗ %1：%2，已跳过")
+                        .arg(app.name,
+                             why.isEmpty() ? QStringLiteral("没有可用的卸载命令") : why));
             ++m_index;
             m_progress->setValue(m_index);
             QTimer::singleShot(0, this, &BatchWizard::runNextApp);
@@ -358,9 +386,13 @@ void BatchWizard::runNextApp()
         plan = fallback;
         logLine(QStringLiteral("  · %1：没有静默命令，改为常规卸载").arg(app.name));
     } else if (m_optPreferSilent && !app.hasQuietCommand()
+               && app.type != PackageType::Store
+               && app.type != PackageType::Driver
                && !plan.program.contains(QStringLiteral("msiexec"), Qt::CaseInsensitive)) {
         logLine(QStringLiteral("  · %1：程序未提供静默参数，已退回常规卸载界面").arg(app.name));
-    } else if (m_optPreferSilent && !app.hasQuietCommand()) {
+    } else if (m_optPreferSilent && !app.hasQuietCommand()
+               && app.type != PackageType::Store
+               && app.type != PackageType::Driver) {
         logLine(QStringLiteral("  · %1：没有 QuietUninstallString，改用 msiexec 的 /qn 静默卸载")
                     .arg(app.name));
     }
@@ -396,57 +428,124 @@ void BatchWizard::runNextApp()
 
 void BatchWizard::onRunnerFinished(bool started, quint32 exitCode, const QString &error)
 {
+    if (!m_running) return;
     if (m_index >= m_queue.size()) return;      // 防御：理论上不会发生
     const InstalledApp app = m_queue.at(m_index);
 
     if (!started) {
         ++m_fail;
         logLine(QStringLiteral("  ✗ %1：卸载程序未能启动（%2）").arg(app.name, error));
-    } else {
-        // 复核：以"产品是否还装着"为准。MSI 优先查产品码状态——升级遗留的
-        // 僵尸登记项会让"键还在不在"永远为真，从而把成功误判成失败。
-        const bool stillThere = appStillInstalled(app);
-        if (!stillThere) {
-            ++m_ok;
-            m_succeeded << app.name;
-            logLine(QStringLiteral("  ✓ %1：卸载完成（退出码 %2）").arg(app.name).arg(exitCode));
-
-            // ---- 卸载成功后自动清理残留 ----
-            if (m_optCleanLeftover) {
-                logLine(QStringLiteral("      正在扫描 %1 的残留…").arg(app.name));
-                setCurrentStep(QStringLiteral("正在扫描 %1 的残留…").arg(app.name));
-                // 扫描在界面线程进行。这里不能 processEvents，否则用户点“完成”会把向导拆掉。
-                const QVector<LeftoverItem> items = LeftoverScanner::scan(app);
-
-                QVector<LeftoverItem> toRemove;
-                for (const LeftoverItem &item : items) {
-                    // 只自动清理“路径已经对上”的项。同名/同厂商的项留给用户在残留窗口里确认。
-                    if (item.match != LeftoverMatch::PathBound) continue;
-                    if ((item.kind == LeftoverKind::Folder || item.kind == LeftoverKind::File)
-                        && isDangerousPath(item.detail))
-                        continue;
-                    toRemove.append(item);
-                }
-
-                if (toRemove.isEmpty()) {
-                    logLine(QStringLiteral("      没有需要清理的残留项"));
-                } else {
-                    const QString backupDir = ForceUninstaller::makeBackupDir();
-                    const RemovalResult result = LeftoverRemover::remove(toRemove, backupDir);
-                    logLine(QStringLiteral("      残留清理：成功 %1 项，失败 %2 项，释放 %3")
-                                .arg(result.successCount)
-                                .arg(result.failedCount)
-                                .arg(formatBytes(result.reclaimedBytes)));
-                    for (const QString &e : result.errors) logLine(QStringLiteral("      ! %1").arg(e));
-                }
-                setCurrentStep(QStringLiteral("正在处理第 %1 / %2 项").arg(m_index + 1).arg(m_queue.size()));
-            }
-        } else {
-            ++m_fail;
-            logLine(QStringLiteral("  ✗ %1：卸载器返回 %2，但注册表登记项仍然存在").arg(app.name).arg(exitCode));
-        }
+        finishCurrentApp();
+        return;
     }
 
+    logLine(QStringLiteral("  · %1：卸载器退出码 %2，等待安装记录更新…")
+                .arg(app.name).arg(exitCode));
+    setCurrentStep(QStringLiteral("正在核验 %1 是否已卸载…").arg(app.name));
+    m_verifyApp = app;
+    // 宽限期内轮询：很多安装器会先退出、再由子进程完成清理。
+    m_verifier->start(app);
+}
+
+void BatchWizard::onVerified(InstallState state)
+{
+    if (!m_running) return;
+    if (m_index >= m_queue.size()) return;
+
+    const InstalledApp app = m_verifyApp;
+
+    if (state == InstallState::Removed) {
+        ++m_ok;
+        m_succeeded << app.name;
+        logLine(QStringLiteral("  ✓ %1：已确认卸载（安装记录消失）").arg(app.name));
+
+        // ---- 卸载成功后自动清理残留 ----
+        if (m_optCleanLeftover) {
+            logLine(QStringLiteral("      正在扫描 %1 的残留…").arg(app.name));
+            setCurrentStep(QStringLiteral("正在扫描 %1 的残留…").arg(app.name));
+
+            const QString backupDir = ForceUninstaller::makeBackupDir();
+            // 扫描/删除都放到工作线程。之前是在 UI 线程同步执行，
+            // 大目录或 schtasks 20 秒超时会让向导“未响应”。
+            m_cleanupWatcher->setFuture(QtConcurrent::run([app, backupDir]() -> CleanupResult {
+                CleanupResult out;
+                const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+                const bool balance = (hr == S_OK || hr == S_FALSE);
+                try {
+                    const QVector<LeftoverItem> items = LeftoverScanner::scan(app);
+                    out.scanned = items.size();
+
+                    QVector<LeftoverItem> toRemove;
+                    for (const LeftoverItem &item : items) {
+                        // 只自动清理“路径已经对上”且默认勾选的项。安装目录只有在
+                        // 名称精确匹配时才默认勾选，避免厂商父目录被整段删除。
+                        if (item.match != LeftoverMatch::PathBound) continue;
+                        if (!item.checked) continue;
+                        if ((item.kind == LeftoverKind::Folder
+                             || item.kind == LeftoverKind::File)
+                            && isDangerousPath(item.detail))
+                            continue;
+                        toRemove.append(item);
+                    }
+
+                    if (!toRemove.isEmpty())
+                        out.removal = LeftoverRemover::remove(toRemove, backupDir);
+                } catch (const std::exception &ex) {
+                    out.error = QString::fromUtf8(ex.what());
+                } catch (...) {
+                    out.error = QStringLiteral("清理残留时出现未知异常");
+                }
+                if (balance) CoUninitialize();
+                return out;
+            }));
+            return;   // 继续走 onCleanupFinished()
+        }
+    } else if (state == InstallState::Installed) {
+        ++m_fail;
+        logLine(QStringLiteral("  ✗ %1：卸载器已退出，但安装记录仍然存在").arg(app.name));
+    } else {
+        ++m_unknown;
+        logLine(QStringLiteral("  ？ %1：无法自动核验，请手动确认是否卸载成功").arg(app.name));
+    }
+
+    finishCurrentApp();
+}
+
+void BatchWizard::onCleanupFinished()
+{
+    if (!m_running) return;
+
+    CleanupResult out;
+    try {
+        out = m_cleanupWatcher->result();
+    } catch (const std::exception &ex) {
+        out.error = QString::fromUtf8(ex.what());
+    } catch (...) {
+        out.error = QStringLiteral("清理残留时出现未知异常");
+    }
+
+    if (!out.error.isEmpty()) {
+        logLine(QStringLiteral("      ! 残留清理失败：%1").arg(out.error));
+    } else if (out.scanned == 0) {
+        logLine(QStringLiteral("      没有需要清理的残留项"));
+    } else if (out.removal.successCount == 0 && out.removal.failedCount == 0) {
+        logLine(QStringLiteral("      没有默认勾选的残留项（同名/同厂商项请手动确认）"));
+    } else {
+        logLine(QStringLiteral("      残留清理：成功 %1 项，失败 %2 项，释放 %3")
+                    .arg(out.removal.successCount)
+                    .arg(out.removal.failedCount)
+                    .arg(formatBytes(out.removal.reclaimedBytes)));
+        for (const QString &e : out.removal.errors)
+            logLine(QStringLiteral("      ! %1").arg(e));
+    }
+
+    setCurrentStep(QStringLiteral("正在处理第 %1 / %2 项")
+                       .arg(m_index + 1).arg(m_queue.size()));
+    finishCurrentApp();
+}
+
+void BatchWizard::finishCurrentApp()
+{
     ++m_index;
     m_progress->setValue(m_index);
     QTimer::singleShot(0, this, &BatchWizard::runNextApp);
@@ -456,14 +555,21 @@ void BatchWizard::finishExecution()
 {
     if (!m_running) return;
     m_running = false;
+    m_verifier->stop();
 
-    m_summaryLabel->setText(
-        QStringLiteral("完成：成功 %1 · 失败 %2 · 跳过 %3%4")
-            .arg(m_ok).arg(m_fail).arg(m_skip)
-            .arg(m_stopRequested ? QStringLiteral("（已被你中止）") : QString()));
-    logLine(QStringLiteral("[%1] 批量卸载结束：成功 %2，失败 %3，跳过 %4")
-                .arg(QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss")))
-                .arg(m_ok).arg(m_fail).arg(m_skip));
+    QString summary = QStringLiteral("完成：成功 %1 · 失败 %2 · 跳过 %3")
+                          .arg(m_ok).arg(m_fail).arg(m_skip);
+    if (m_unknown > 0)
+        summary += QStringLiteral(" · 无法核验 %1").arg(m_unknown);
+    if (m_stopRequested) summary += QStringLiteral("（已被你中止）");
+    m_summaryLabel->setText(summary);
+
+    QString logText = QStringLiteral("[%1] 批量卸载结束：成功 %2，失败 %3，跳过 %4")
+                          .arg(QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss")))
+                          .arg(m_ok).arg(m_fail).arg(m_skip);
+    if (m_unknown > 0)
+        logText += QStringLiteral("，无法核验 %1").arg(m_unknown);
+    logLine(logText);
     setCurrentStep(QStringLiteral("已结束"));
 
     button(QWizard::CancelButton)->setEnabled(false);

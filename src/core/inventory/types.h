@@ -78,6 +78,7 @@ struct InventoryRecord {
     QString quietUninstallString;
     QString productCode;       // MSI GUID / AppX full name / oemXX.inf
     QString registryPath;
+    QStringList keywords;      // 搜索/残留匹配候选（ARP 的 buildKeywords 结果）
     QString note;
     QDate   installDate;
     qint64  sizeBytes = -1;
